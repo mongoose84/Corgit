@@ -27,7 +27,7 @@ mod writequeue;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -86,6 +86,12 @@ struct AppState {
     /// Re-entrancy guard (§6): a sweep never starts while one is in flight.
     /// A partial tick is skipped; a full sweep is queued — see `SweepGate`.
     sweep_gate: sweep::SweepGate,
+    /// What the last sweep cost, which is what paces the next poll — see
+    /// `sweep::poll_interval`.
+    last_sweep_ms: AtomicU64,
+    /// The selected repo as the frontend last heard it, so a poll can stay
+    /// quiet when nothing moved — see `sweep::Shown`.
+    shown: Mutex<Option<sweep::Shown>>,
     /// The periodic status-sweep ticker (§6 focus gating). `Some` only while
     /// the window is focused — aborted on blur so an unfocused window truly
     /// goes idle rather than merely skipping its own ticks, and restarted
@@ -112,9 +118,10 @@ struct AppState {
     /// `write_queues` rather than inside it on purpose — see `inflight.rs`:
     /// the queue is a correctness guarantee, this is something to draw.
     in_flight: Arc<inflight::InFlightWrites>,
-    /// FS watchers, one per repo (§6). No longer the hot set: on Windows a
+    /// FS watchers, over every repo (§6). No longer the hot set: on Windows a
     /// subtree watch is one handle whatever its depth, so every repo gets one
-    /// and the sweep stops being the refresh mechanism.
+    /// and the sweep stops being the refresh mechanism. On Linux one watcher
+    /// covers every `.git` and the poll covers the working trees.
     watchers: watch::RepoWatchers,
     /// The View menu's two checkboxes' actual state — the checkboxes
     /// themselves only mirror this (§9.3: Rust owns state). The only piece of
@@ -139,6 +146,8 @@ impl AppState {
             git,
             root: Mutex::new(None),
             sweep_gate: sweep::SweepGate::default(),
+            last_sweep_ms: AtomicU64::new(0),
+            shown: Mutex::new(None),
             ticker: Mutex::new(None),
             fetch_sweeping: AtomicBool::new(false),
             bulk_cancelled: AtomicBool::new(false),
@@ -225,6 +234,18 @@ impl RootState {
         }
 
         self.repos = repos;
+    }
+
+    /// Whether `merge_sweep_results` would change anything. A skipped repo is in
+    /// neither map and so counts as unchanged, which is what the merge does
+    /// with it too.
+    pub(crate) fn differs_from(
+        &self,
+        statuses: &HashMap<String, RepoStatus>,
+        errors: &HashMap<String, String>,
+    ) -> bool {
+        statuses.iter().any(|(id, status)| self.statuses.get(id) != Some(status))
+            || errors.iter().any(|(id, err)| self.errors.get(id) != Some(err))
     }
 
     /// Fold one sweep's results into the open root (§6).
@@ -536,7 +557,15 @@ fn repo_path<R: Runtime>(app: &AppHandle<R>, repo_id: &str) -> Result<PathBuf, S
 async fn repo_files(repo_id: String, app: AppHandle) -> Result<FileChanges, String> {
     let path = repo_path(&app, &repo_id)?;
     let _read_guard = app.state::<AppState>().write_queues.read(&repo_id).await;
-    status::query_files(&path).await
+    let (status, files) = status::query_with_files(&path).await?;
+
+    // The baseline the next poll compares against. Without it the first poll
+    // after every selection would find nothing to compare with, publish, and
+    // reload a graph the user may already have scrolled.
+    let shown = sweep::Shown::new(&repo_id, &path, &status, &files);
+    *app.state::<AppState>().shown.lock().expect("shown mutex poisoned") = Some(shown);
+
+    Ok(files)
 }
 
 #[tauri::command]
@@ -1531,6 +1560,16 @@ fn start_ticker(app: &AppHandle) {
 
     let app = app.clone();
     *ticker = Some(tauri::async_runtime::spawn(async move {
+        // Where nothing watches the working trees, the tick is what finds an
+        // edit, so it covers every repo and comes round in seconds (§6).
+        if !watch::WATCH_WORKING_TREE {
+            loop {
+                let last = Duration::from_millis(app.state::<AppState>().last_sweep_ms.load(Ordering::Relaxed));
+                tokio::time::sleep(sweep::poll_interval(last, interval)).await;
+                sweep::trigger_sweep(&app, sweep::Scope::Poll);
+            }
+        }
+
         let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(interval).await;
@@ -1972,6 +2011,26 @@ mod tests {
 
         assert_eq!(root.statuses["api"].branch.as_deref(), Some("main"));
         assert_eq!(root.errors["billing"], "boom");
+    }
+
+    /// What keeps a poll quiet (§6), including the transitions between the two
+    /// maps: a repo that starts failing, or recovers, has changed.
+    #[test]
+    fn a_sweep_differs_only_when_a_repo_moved() {
+        let mut root = root_with(&["api"], &[], None);
+        root.statuses.insert("api".to_string(), status_with("main"));
+        let none = HashMap::new();
+        let ok = |branch: &str| HashMap::from([("api".to_string(), status_with(branch))]);
+        let failed = HashMap::from([("api".to_string(), "boom".to_string())]);
+
+        assert!(!root.differs_from(&HashMap::new(), &none), "a skipped repo is not a change");
+        assert!(!root.differs_from(&ok("main"), &none));
+        assert!(root.differs_from(&ok("release"), &none));
+        assert!(root.differs_from(&HashMap::new(), &failed));
+
+        root.merge_sweep_results(&HashMap::new(), &failed);
+        assert!(!root.differs_from(&HashMap::new(), &failed), "the same failure again is not news");
+        assert!(root.differs_from(&ok("main"), &none), "a recovery is");
     }
 
     /// §6: "5–10 min, jittered" — verified against the default 300 s setting

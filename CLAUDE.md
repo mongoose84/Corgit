@@ -6,12 +6,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Corgit — a Tauri 2 desktop app (Svelte 5 + Rust) that is a dashboard over *many* local git
 repositories, not a general git client. Four verbs: fetch, pull, commit, push, plus staging
-and branch switching. Windows-only for v1.
+and branch switching. Windows for v1; Linux support is in progress (§10).
 
 ## Commands
 
 ```sh
-npm run tauri:dev        # the real app (needs Rust + MSVC build tools)
+npm run tauri:dev        # the real app (needs Rust + MSVC build tools, or GTK/WebKitGTK headers on Linux)
 npm run dev              # frontend only, http://localhost:1420 — no Rust, no git
 ```
 
@@ -103,7 +103,11 @@ working tree *and* `.git` — on Windows a subtree watch is one handle whatever 
 tree" applies to inotify and not here. The status sweep is now a reconciliation pass: most
 ticks cover only repos no watcher would take, and a full pass runs every fifth tick.
 
-This is the one place where spending is worth it, because **the sweep is spawn-bound, not
+**Linux is the exception** (`watch::WATCH_WORKING_TREE`): one shared watcher covers every
+`.git`, and `Scope::Poll` reads every repo about every 5 s because processes are cheap there.
+A poll must publish only what changed — `status:repo` reloads the graph from page one.
+
+On Windows this is the one place where spending is worth it, because **the sweep is spawn-bound, not
 git-bound**: a bare `git version` costs 85 ms on the bench machine against 2–10 ms of
 actual work per repo, so §1's 300 ms budget is unreachable for as long as a tick spawns one
 process per repo. Tuning the status flags, the concurrency cap, or `core.fsmonitor` all aim
@@ -145,9 +149,9 @@ still available in a details view (§13). Do not truncate stderr at the boundary
 ## CI
 
 Two required checks on `main`: **Frontend** (Linux — `npm ci`, check, test, `vite build`)
-and **Backend** (Windows — clippy with `-D warnings`, `cargo test`). Windows because that
-is what v1 ships and what the code is written against: `#[cfg(windows)]` process flags, the
-Git-for-Windows launcher hop, `wt.exe` discovery.
+and **Backend** (Windows — clippy with `-D warnings`, `cargo test`). **Backend (Linux)** runs
+the same two commands, because each platform compiles `#[cfg]` arms the other never sees.
+Whether it is *required* is a branch-protection setting on GitHub, not something in this repo.
 
 The backend job is dominated by compiling ~506 crates: ~3 min cold, ~25 s warm. The
 `Swatinem/rust-cache` step is the only thing that matters for its runtime, and it can only

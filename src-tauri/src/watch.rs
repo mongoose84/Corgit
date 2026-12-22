@@ -9,6 +9,14 @@
 //! a recursive watch really does cost a descriptor per directory. Hence
 //! `WATCH_WORKING_TREE` below rather than a change of rule for everyone.
 //!
+//! **On Linux only `.git` is watched, by one watcher shared between all repos**
+//! (`SharedWatch`). Two inotify limits shape that, not one: watches are per
+//! directory, which rules out the working trees, and *instances* are capped per
+//! user — 128 by default, with the desktop already holding a few dozen — which
+//! rules out a watcher per repo. Working-tree edits are found by the poll
+//! instead (`sweep::Scope::Poll`), which Linux can afford because a git process
+//! costs ~1 ms there rather than ~85.
+//!
 //! This is what makes the status sweep a reconciliation pass instead of the
 //! refresh mechanism (§6). The sweep spawns one `git status` per repo and
 //! process creation is 85–95 % of that cost, so the way under §1's 300 ms
@@ -21,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
@@ -32,12 +40,13 @@ use crate::sweep::emit_repo_status;
 
 /// Whether this platform gives subtree watches cheaply enough to point one at
 /// a working tree (§6). Windows does; inotify does not, and there the watch
-/// stays inside `.git` and working-tree changes wait for the sweep.
+/// stays inside `.git` and working-tree changes wait for the poll — which is
+/// why the ticker in `lib.rs` reads this too: a repo watched only in `.git` is
+/// *not* one the sweep may skip.
 ///
 /// A `const` rather than `#[cfg]` at each use site so both arms keep compiling
-/// on both platforms — the Linux build is a v2 deliverable (§10) that nobody
-/// runs today, which is exactly how it would rot.
-const WATCH_WORKING_TREE: bool = cfg!(windows);
+/// on both platforms, and neither can rot while the other is being worked on.
+pub(crate) const WATCH_WORKING_TREE: bool = cfg!(windows);
 
 /// "~200 ms" per §6 — git writes several files per operation (HEAD, index, a
 /// ref), so this coalesces a burst into one refresh instead of several. This
@@ -101,9 +110,25 @@ struct ReadState {
     pending: bool,
 }
 
+/// The live watches. Only one of the two fields is ever used on a given
+/// platform — see `WATCH_WORKING_TREE`.
+#[derive(Default)]
+struct Watching {
+    /// One recursive watcher per repo, working tree included.
+    own: HashMap<String, Debouncer<RecommendedWatcher>>,
+    /// One watcher for every repo's `.git`.
+    shared: Option<SharedWatch>,
+}
+
+impl Watching {
+    fn covers(&self, repo_id: &str) -> bool {
+        self.own.contains_key(repo_id) || self.shared.as_ref().is_some_and(|shared| shared.covers(repo_id))
+    }
+}
+
 #[derive(Default)]
 pub struct RepoWatchers {
-    watchers: Mutex<HashMap<String, Debouncer<RecommendedWatcher>>>,
+    watchers: Mutex<Watching>,
     /// When each repo last had a status read triggered from here, and whether
     /// one is already waiting out the throttle — the state behind
     /// `MIN_INTERVAL`. Kept beside the watchers rather than inside each
@@ -122,9 +147,7 @@ impl RepoWatchers {
     /// a linked worktree is a normal case here, not an error path, and
     /// silently treating one as watched is how a row goes stale for good.
     pub fn sync<R: Runtime>(&self, app: &AppHandle<R>, repos: &[(String, PathBuf)]) -> Vec<String> {
-        let mut watchers = self.watchers.lock().expect("watchers mutex poisoned");
-
-        watchers.retain(|id, _| repos.iter().any(|(repo_id, _)| repo_id == id));
+        let mut watching = self.watchers.lock().expect("watchers mutex poisoned");
 
         // The throttle state goes with them. It deliberately survives
         // `clear()` — a blur must not hand every repo a free pass through the
@@ -133,6 +156,26 @@ impl RepoWatchers {
         // ones. Pruned here rather than in `clear` because this is the call
         // that knows which repos there are now.
         self.retain_reads(|id| repos.iter().any(|(repo_id, _)| repo_id == id));
+
+        if !WATCH_WORKING_TREE {
+            if repos.is_empty() {
+                watching.shared = None;
+                return Vec::new();
+            }
+            if watching.shared.is_none() {
+                watching.shared = SharedWatch::new(app.clone());
+            }
+            return match watching.shared.as_mut() {
+                Some(shared) => shared.sync(repos),
+                // No watcher to be had at all — the instance limit, most
+                // likely. Everything is on the poll, which reads every repo
+                // anyway, so this costs promptness and not correctness.
+                None => repos.iter().map(|(id, _)| id.clone()).collect(),
+            };
+        }
+
+        let watchers = &mut watching.own;
+        watchers.retain(|id, _| repos.iter().any(|(repo_id, _)| repo_id == id));
 
         let mut unwatchable = Vec::new();
         for (id, path) in repos {
@@ -163,7 +206,7 @@ impl RepoWatchers {
     /// forget that. A deferred read still waiting finds its repo unwatched and
     /// stands down — see `finish_deferred`.
     pub fn clear(&self) {
-        self.watchers.lock().expect("watchers mutex poisoned").clear();
+        *self.watchers.lock().expect("watchers mutex poisoned") = Watching::default();
     }
 
     /// Whether this repo may be read again yet, and if not, when — recording
@@ -207,7 +250,7 @@ impl RepoWatchers {
     /// never happens would wedge this repo out of the throttle for good.
     fn finish_deferred(&self, repo_id: &str) -> bool {
         let watched =
-            self.watchers.lock().expect("watchers mutex poisoned").contains_key(repo_id);
+            self.watchers.lock().expect("watchers mutex poisoned").covers(repo_id);
 
         let mut reads = self.reads.lock().expect("reads mutex poisoned");
         if let Some(state) = reads.get_mut(repo_id) {
@@ -248,50 +291,159 @@ fn start<R: Runtime>(app: AppHandle<R>, repo_id: String, repo_path: PathBuf) -> 
             return;
         }
 
-        // Runs on the debouncer's own thread, not async — hand off to the
-        // async runtime the same way `write_and_refresh` publishes a status
-        // after any other mutation.
-        let app = app.clone();
-        let repo_id = repo_id.clone();
-        let path = callback_path.clone();
-        tauri::async_runtime::spawn(async move {
-            // Bound before the `match` rather than matched on directly: the
-            // `State` temporary would otherwise live to the end of the match
-            // and so be held across the `.await` inside it.
-            let claim = app.state::<crate::AppState>().watchers.claim(&repo_id);
-            match claim {
-                Claim::Now => {}
-                Claim::Queued => return,
-                Claim::After(wait) => {
-                    tokio::time::sleep(wait).await;
-                    if !app.state::<crate::AppState>().watchers.finish_deferred(&repo_id) {
-                        return;
-                    }
-                }
-            }
-            emit_repo_status(&app, &repo_id, &path).await;
-        });
+        refresh(app.clone(), repo_id.clone(), callback_path.clone());
     })
     .ok()?;
 
-    if WATCH_WORKING_TREE {
-        // One recursive watch covering `.git` and the working tree together.
-        // Every path inside `.git` is a legitimate reason to refresh (a
-        // commit's COMMIT_EDITMSG, say) and so is every tracked file, so the
-        // filtering that matters is `is_noise`, not the watch's scope.
-        debouncer.watcher().watch(&repo_path, RecursiveMode::Recursive).ok()?;
-    } else {
-        // Non-recursive on `.git` itself covers HEAD/index/ORIG_HEAD/etc. in
-        // one watch; `refs` needs its own recursive watch since it's a
-        // subdirectory. Working-tree changes wait for the sweep here (§6).
-        debouncer.watcher().watch(&git_dir, RecursiveMode::NonRecursive).ok()?;
-        let refs_dir = git_dir.join("refs");
-        if refs_dir.is_dir() {
-            let _ = debouncer.watcher().watch(&refs_dir, RecursiveMode::Recursive);
+    // One recursive watch covering `.git` and the working tree together.
+    // Every path inside `.git` is a legitimate reason to refresh (a commit's
+    // COMMIT_EDITMSG, say) and so is every tracked file, so the filtering that
+    // matters is `is_noise`, not the watch's scope.
+    debouncer.watcher().watch(&repo_path, RecursiveMode::Recursive).ok()?;
+
+    Some(debouncer)
+}
+
+/// Reads one repo because a watcher said to, once the throttle allows it.
+///
+/// Called on a debouncer's own thread, not async — so it hands off to the async
+/// runtime the same way `write_and_refresh` publishes a status after any other
+/// mutation.
+fn refresh<R: Runtime>(app: AppHandle<R>, repo_id: String, path: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        // Bound before the `match` rather than matched on directly: the
+        // `State` temporary would otherwise live to the end of the match
+        // and so be held across the `.await` inside it.
+        let claim = app.state::<crate::AppState>().watchers.claim(&repo_id);
+        match claim {
+            Claim::Now => {}
+            Claim::Queued => return,
+            Claim::After(wait) => {
+                tokio::time::sleep(wait).await;
+                if !app.state::<crate::AppState>().watchers.finish_deferred(&repo_id) {
+                    return;
+                }
+            }
+        }
+        emit_repo_status(&app, &repo_id, &path).await;
+    });
+}
+
+/// `.git` directory → the repo it belongs to, as (id, repo path). What turns an
+/// event from the shared watcher back into a repo.
+type Owners = HashMap<PathBuf, (String, PathBuf)>;
+
+/// One watcher over every repo's `.git` (§6) — what platforms without subtree
+/// watches get. See the module comment for why it is one and not one each.
+struct SharedWatch {
+    debouncer: Debouncer<RecommendedWatcher>,
+    /// Shared with the callback, which runs on the debouncer's thread.
+    owners: Arc<Mutex<Owners>>,
+}
+
+impl SharedWatch {
+    fn new<R: Runtime>(app: AppHandle<R>) -> Option<Self> {
+        let owners = Arc::new(Mutex::new(Owners::new()));
+        let lookup = owners.clone();
+
+        let debouncer = new_debouncer(DEBOUNCE, move |result: DebounceEventResult| {
+            let events = match result {
+                Ok(events) => events,
+                // Unlike a per-repo watcher's, this error does not say whose
+                // events were lost. Reading every repo is the honest answer,
+                // and it is what the poll is about to do within seconds.
+                Err(err) => {
+                    log::warn!("the .git watcher reported an error ({err})");
+                    return;
+                }
+            };
+
+            let owners = lookup.lock().expect("watch owners mutex poisoned");
+            let touched: HashMap<String, PathBuf> =
+                events.iter().filter_map(|event| owner_of(&owners, &event.path).cloned()).collect();
+            drop(owners);
+
+            for (repo_id, path) in touched {
+                refresh(app.clone(), repo_id, path);
+            }
+        });
+
+        match debouncer {
+            Ok(debouncer) => Some(Self { debouncer, owners }),
+            Err(err) => {
+                log::warn!("no file watcher available; relying on the poll alone ({err})");
+                None
+            }
         }
     }
 
-    Some(debouncer)
+    fn covers(&self, repo_id: &str) -> bool {
+        self.owners.lock().expect("watch owners mutex poisoned").values().any(|(id, _)| id == repo_id)
+    }
+
+    /// The same contract as `RepoWatchers::sync`: diff, drop, add, and return
+    /// the ids that would not take a watch.
+    fn sync(&mut self, repos: &[(String, PathBuf)]) -> Vec<String> {
+        let gone: Vec<PathBuf> = {
+            let mut owners = self.owners.lock().expect("watch owners mutex poisoned");
+            let gone: Vec<PathBuf> = owners
+                .iter()
+                .filter(|(_, (id, _))| !repos.iter().any(|(repo_id, _)| repo_id == id))
+                .map(|(git_dir, _)| git_dir.clone())
+                .collect();
+            for git_dir in &gone {
+                owners.remove(git_dir);
+            }
+            gone
+        };
+        for git_dir in gone {
+            // Failure here is the ordinary case of a repo that was deleted:
+            // the kernel drops a watch along with its directory.
+            let _ = self.debouncer.watcher().unwatch(&git_dir.join("refs"));
+            let _ = self.debouncer.watcher().unwatch(&git_dir);
+        }
+
+        let mut unwatchable = Vec::new();
+        for (id, path) in repos {
+            if self.covers(id) {
+                continue;
+            }
+            let git_dir = path.join(".git");
+            if !git_dir.is_dir() || !self.watch(&git_dir) {
+                unwatchable.push(id.clone());
+                continue;
+            }
+            self.owners
+                .lock()
+                .expect("watch owners mutex poisoned")
+                .insert(git_dir, (id.clone(), path.clone()));
+        }
+        unwatchable
+    }
+
+    /// Non-recursive on `.git` itself covers HEAD, index, ORIG_HEAD and
+    /// packed-refs in one watch; `refs` needs its own recursive one since it is
+    /// a subdirectory. Never recursive on `.git`: `objects` alone is up to 257
+    /// directories, each a watch spent on files that say nothing `index` and
+    /// `refs` did not already.
+    fn watch(&mut self, git_dir: &Path) -> bool {
+        let watcher = self.debouncer.watcher();
+        if watcher.watch(git_dir, RecursiveMode::NonRecursive).is_err() {
+            return false;
+        }
+        let refs_dir = git_dir.join("refs");
+        if refs_dir.is_dir() {
+            let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+        }
+        true
+    }
+}
+
+/// Which repo a changed path belongs to. Walks up from the path rather than
+/// testing every repo's prefix, so a burst costs its own depth and not the
+/// number of repos open.
+fn owner_of<'a>(owners: &'a Owners, changed: &Path) -> Option<&'a (String, PathBuf)> {
+    changed.ancestors().find_map(|dir| owners.get(dir))
 }
 
 /// Whether a changed path is one git will never report anyway (§6).
@@ -349,6 +501,19 @@ mod tests {
     #[test]
     fn a_path_outside_the_repo_is_not_noise() {
         assert!(!is_noise(Path::new("C:/dev/code/thing"), Path::new("C:/elsewhere/file.txt")));
+    }
+
+    #[test]
+    fn a_shared_watch_event_is_traced_to_its_repo() {
+        let owners = Owners::from([
+            (PathBuf::from("/code/api/.git"), ("api".to_string(), PathBuf::from("/code/api"))),
+            (PathBuf::from("/code/api-docs/.git"), ("api-docs".to_string(), PathBuf::from("/code/api-docs"))),
+        ]);
+        let owner = |path: &str| owner_of(&owners, Path::new(path)).map(|(id, _)| id.as_str());
+
+        assert_eq!(owner("/code/api/.git/index"), Some("api"));
+        assert_eq!(owner("/code/api-docs/.git/refs/heads/feature/x"), Some("api-docs"));
+        assert_eq!(owner("/code/other/.git/index"), None);
     }
 
     /// Both halves of the throttle in one: the first read through, and the

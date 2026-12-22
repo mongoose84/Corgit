@@ -21,7 +21,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -72,9 +73,9 @@ struct RepoStatusEvent {
     files: Option<FileChanges>,
 }
 
-/// Which repos a sweep covers (§6). Two answers, because the watchers made
-/// the question worth asking: most ticks only owe something to the repos
-/// nothing is watching.
+/// Which repos a sweep covers, and what it is for (§6). The watchers made the
+/// question worth asking: where they cover the working tree, most ticks only
+/// owe something to the repos nothing is watching.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     /// Every repo — the reconciliation pass. Repairs whatever the watchers
@@ -84,6 +85,20 @@ pub(crate) enum Scope {
     /// Only repos with no working watcher, which is usually none of them and
     /// therefore usually free.
     Unwatched,
+    /// Every repo, on the short interval a platform without working-tree
+    /// watches needs (`watch::WATCH_WORKING_TREE`). Here the sweep *is* the
+    /// refresh mechanism, so it runs every few seconds — and publishes only
+    /// what moved, because publishing is not free on the other side: a
+    /// `status:repo` reloads the graph from its first page, and doing that
+    /// every tick would throw a user out of the history they had scrolled to.
+    Poll,
+}
+
+/// Whether a sweep reports what it found or only what is different.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    Always,
+    IfChanged,
 }
 
 /// Sweep the currently open root, if any — a no-op with no root open. Shared
@@ -95,7 +110,7 @@ pub(crate) fn trigger_sweep<R: Runtime>(app: &AppHandle<R>, scope: Scope) {
     let Some(root) = current.as_ref() else { return };
     let generation = root.generation;
     let repos: Vec<Repo> = match scope {
-        Scope::All => root.repos.clone(),
+        Scope::All | Scope::Poll => root.repos.clone(),
         Scope::Unwatched => root
             .repos
             .iter()
@@ -112,22 +127,25 @@ pub(crate) fn trigger_sweep<R: Runtime>(app: &AppHandle<R>, scope: Scope) {
         return;
     }
 
-    spawn_sweep(app, generation, repos, scope == Scope::All);
+    // A poll turned away is skipped like any partial tick: the next is seconds
+    // off and asks the same question.
+    let publish = if scope == Scope::Poll { Publish::IfChanged } else { Publish::Always };
+    spawn_sweep(app, generation, repos, scope == Scope::All, publish);
 }
 
 /// A full sweep of a root someone has just opened or rescanned — always
 /// queued if one is already running, because the rows it fills in have no
 /// other way to arrive (§6).
 pub(crate) fn start_sweep<R: Runtime>(app: &AppHandle<R>, generation: u64, repos: Vec<Repo>) {
-    spawn_sweep(app, generation, repos, true);
+    spawn_sweep(app, generation, repos, true, Publish::Always);
 }
 
-fn spawn_sweep<R: Runtime>(app: &AppHandle<R>, generation: u64, repos: Vec<Repo>, queue: bool) {
+fn spawn_sweep<R: Runtime>(app: &AppHandle<R>, generation: u64, repos: Vec<Repo>, queue: bool, publish: Publish) {
     if !app.state::<AppState>().sweep_gate.begin(queue) {
         return;
     }
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { sweep(app, generation, repos).await });
+    tauri::async_runtime::spawn(async move { sweep(app, generation, repos, publish).await });
 }
 
 /// The re-entrancy guard (§6), and the one request it remembers.
@@ -209,7 +227,8 @@ fn release<R: Runtime>(app: &AppHandle<R>) {
         };
         if let Some((generation, repos)) = next {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move { sweep(app, generation, repos).await });
+            // `Always`: only full sweeps queue, and somebody is waiting on each.
+            tauri::async_runtime::spawn(async move { sweep(app, generation, repos, Publish::Always).await });
             return;
         }
         // The root closed while the request waited: nothing to sweep, so go
@@ -220,7 +239,7 @@ fn release<R: Runtime>(app: &AppHandle<R>) {
 
 /// Runs one sweep. The caller already holds `SweepGate`, and every path out of
 /// here ends with `release`, directly or through `finish_stragglers`.
-async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>) {
+async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>, publish: Publish) {
     let (write_queues, reconcile) = {
         let state = app.state::<AppState>();
 
@@ -260,10 +279,13 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>)
     }
 
     let state = app.state::<AppState>();
+    state.last_sweep_ms.store(elapsed_ms, Ordering::Relaxed);
 
-    let outcome = {
+    let (moved, outcome) = {
         let mut current = state.root.lock().expect("root mutex poisoned");
-        decide(current.as_mut(), generation, &statuses, &errors, elapsed_ms)
+        // Asked before `decide` merges the answer away.
+        let moved = current.as_ref().is_some_and(|root| root.differs_from(&statuses, &errors));
+        (moved, decide(current.as_mut(), generation, &statuses, &errors, elapsed_ms))
     };
 
     match outcome {
@@ -275,10 +297,15 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>)
             // first. Errors are deliberately not cached — a repo that failed
             // this round keeps whatever the *previous* successful sweep or
             // cache load left behind, until it succeeds again.
-            persist_cache(&app, &event.root, event.statuses.clone(), last_fetch_at).await;
+            //
+            // A poll that found nothing new does neither: the file and the
+            // rows already say exactly this.
+            if moved || publish == Publish::Always {
+                persist_cache(&app, &event.root, event.statuses.clone(), last_fetch_at).await;
 
-            if let Err(err) = app.emit(SWEEP_EVENT, event) {
-                log::warn!("could not publish sweep results ({err})");
+                if let Err(err) = app.emit(SWEEP_EVENT, event) {
+                    log::warn!("could not publish sweep results ({err})");
+                }
             }
 
             // Released only now: the guard has to cover the cache write and
@@ -298,7 +325,7 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>)
             } else {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    finish_stragglers(app, generation, stragglers).await;
+                    finish_stragglers(app, generation, stragglers, publish).await;
                 });
             }
 
@@ -323,7 +350,7 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>)
             if let Some((repo_id, path)) = reconcile {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    emit_repo_status(&app, &repo_id, &path).await;
+                    publish_repo(&app, &repo_id, &path, publish).await;
                 });
             }
         }
@@ -484,6 +511,59 @@ pub(crate) const SWEEP_PATIENCE: Duration = Duration::from_secs(3);
 /// current. Lowering this number gives back the cost the watchers removed.
 pub(crate) const RECONCILE_EVERY: u32 = 5;
 
+/// The shortest gap between two polls (§6), and the usual one.
+///
+/// The user-facing question is how long an edit made elsewhere goes unnoticed
+/// while Corgit has focus, and on Linux the answer is cheap: a `git status`
+/// there costs 2–7 ms all in, against the 60–340 ms that made this unthinkable
+/// on Windows.
+const POLL_FLOOR: Duration = Duration::from_secs(5);
+
+/// How long to wait before the next poll, given what the last sweep cost.
+///
+/// Ten times that cost, so polling never holds the 8-process cap (§7.3) for
+/// more than about a tenth of the time. On an ordinary root the floor wins and
+/// this is 5 s; it is a root of huge repos, or a cold disk, that would otherwise
+/// be swept back to back with every click queueing behind it. `ceiling` is the
+/// `statusSweepSecs` setting — the interval the other platforms tick at.
+pub(crate) fn poll_interval(last_sweep: Duration, ceiling: Duration) -> Duration {
+    (last_sweep * 10).clamp(POLL_FLOOR, ceiling.max(POLL_FLOOR))
+}
+
+/// What the frontend was last told about the selected repo (§5.2, §5.4), so a
+/// poll can tell whether there is anything new to say.
+///
+/// Counts and paths are not enough: editing a file that was already modified
+/// moves neither, and the open diff is stale all the same. So each listed file
+/// carries its modification time and size too — what git's own index compares
+/// before it will read a file. Reading contents instead would be certain, and
+/// would cost a read of every changed file every few seconds.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Shown {
+    repo_id: String,
+    status: RepoStatus,
+    files: FileChanges,
+    stamps: Vec<Option<(SystemTime, u64)>>,
+}
+
+impl Shown {
+    /// `stat` on at most the listed files — the lists stop at 100 a side — so
+    /// this is microseconds, next to the `git status` it follows.
+    pub(crate) fn new(repo_id: &str, repo: &Path, status: &RepoStatus, files: &FileChanges) -> Self {
+        let stamp = |path: &str| {
+            // Not followed: git tracks the link, not what it points at.
+            let meta = std::fs::symlink_metadata(repo.join(path)).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        let stamps = [&files.staged, &files.unstaged, &files.conflicted]
+            .into_iter()
+            .flatten()
+            .map(|entry| stamp(&entry.path))
+            .collect();
+        Self { repo_id: repo_id.to_string(), status: status.clone(), files: files.clone(), stamps }
+    }
+}
+
 /// Publishes the repos that outran [`SWEEP_PATIENCE`], one at a time as they
 /// land, and only then lets the next sweep start.
 ///
@@ -493,7 +573,12 @@ pub(crate) const RECONCILE_EVERY: u32 = 5;
 /// (§5.2). Carrying the status the read already produced rather than calling
 /// `emit_repo_status` matters for the same reason `query_with_files` exists —
 /// re-reading would spend another process to learn what is in hand.
-async fn finish_stragglers<R: Runtime>(app: AppHandle<R>, generation: u64, stragglers: Vec<StatusTask>) {
+async fn finish_stragglers<R: Runtime>(
+    app: AppHandle<R>,
+    generation: u64,
+    stragglers: Vec<StatusTask>,
+    publish: Publish,
+) {
     let state = app.state::<AppState>();
     let mut published = 0usize;
 
@@ -501,12 +586,16 @@ async fn finish_stragglers<R: Runtime>(app: AppHandle<R>, generation: u64, strag
     while let Some(task) = remaining.next() {
         let Ok((repo_id, Some(status))) = task.await else { continue };
 
-        let root_path = {
+        let (root_path, moved) = {
             let mut current = state.root.lock().expect("root mutex poisoned");
             // Same guard as the batch: a result whose root was replaced while
             // it was reading must not be written over the new one.
             match current.as_mut() {
                 Some(root) if root.generation == generation => {
+                    let moved = match &status {
+                        Ok(fresh) => root.statuses.get(&repo_id) != Some(fresh),
+                        Err(err) => root.errors.get(&repo_id) != Some(err),
+                    };
                     match &status {
                         Ok(fresh) => {
                             root.statuses.insert(repo_id.clone(), fresh.clone());
@@ -517,7 +606,7 @@ async fn finish_stragglers<R: Runtime>(app: AppHandle<R>, generation: u64, strag
                             root.statuses.remove(&repo_id);
                         }
                     }
-                    root.path.clone()
+                    (root.path.clone(), moved)
                 }
                 // The root was replaced under us. Every straggler still out
                 // describes it, so they go the same way the `Discard` arm
@@ -529,6 +618,10 @@ async fn finish_stragglers<R: Runtime>(app: AppHandle<R>, generation: u64, strag
                 }
             }
         };
+
+        if !moved && publish == Publish::IfChanged {
+            continue;
+        }
 
         published += 1;
         let event = RepoStatusEvent {
@@ -571,6 +664,12 @@ async fn finish_stragglers<R: Runtime>(app: AppHandle<R>, generation: u64, strag
 /// debounced FS-watcher callbacks (§6) can call it directly, the same way
 /// `write_and_refresh` does after every mutating command.
 pub(crate) async fn emit_repo_status<R: Runtime>(app: &AppHandle<R>, repo_id: &str, path: &Path) {
+    publish_repo(app, repo_id, path, Publish::Always).await;
+}
+
+/// `emit_repo_status`, except that a poll says nothing about a selected repo
+/// that looks exactly as it did when the frontend last heard about it.
+async fn publish_repo<R: Runtime>(app: &AppHandle<R>, repo_id: &str, path: &Path, publish: Publish) {
     let state = app.state::<AppState>();
 
     // Whether the middle pane is looking at this repo decides how much of the
@@ -609,6 +708,16 @@ pub(crate) async fn emit_repo_status<R: Runtime>(app: &AppHandle<R>, repo_id: &s
     } else {
         (status::query(path).await, None)
     };
+
+    if let (Ok(status), Some(files)) = (&status, &files) {
+        let now = Some(Shown::new(repo_id, path, status, files));
+        let mut shown = state.shown.lock().expect("shown mutex poisoned");
+        let same = *shown == now;
+        *shown = now;
+        if same && publish == Publish::IfChanged {
+            return;
+        }
+    }
 
     let published = {
         let mut current = state.root.lock().expect("root mutex poisoned");
@@ -666,6 +775,17 @@ mod tests {
             SWEEP_PATIENCE >= Duration::from_secs(2),
             "a full pass over 69 repos costs ~1.2 s; splitting that one is noise, not news",
         );
+    }
+
+    /// The floor for an ordinary root, a share of the time for a slow one, and
+    /// never longer than the setting — nor shorter than the floor because of it.
+    #[test]
+    fn a_poll_backs_off_from_a_slow_root() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(poll_interval(Duration::from_millis(80), minute), POLL_FLOOR);
+        assert_eq!(poll_interval(Duration::from_secs(2), minute), Duration::from_secs(20));
+        assert_eq!(poll_interval(Duration::from_secs(30), minute), minute);
+        assert_eq!(poll_interval(Duration::from_secs(30), Duration::from_secs(1)), POLL_FLOOR);
     }
 
     use std::collections::HashSet;
@@ -781,6 +901,58 @@ mod tests {
         }
         assert!(gate.finish());
         assert!(!gate.finish(), "five requests queued more than one rerun");
+    }
+
+    /// The poll's two promises for the selected repo, against real git and a
+    /// real file. Silence when nothing moved is what keeps the graph where the
+    /// user scrolled it; speaking up for an edit that moves no count is what
+    /// keeps the open diff from going stale — and that second one is invisible
+    /// to anything comparing statuses or file lists.
+    #[test]
+    fn a_poll_reports_an_edit_to_an_already_modified_file_and_nothing_else() {
+        let h = crate::mockapp::Harness::new("poll-quiet");
+        let git = crate::testrepo::TempRepo::new("poll-quiet");
+        git.write("a.txt", "one\n");
+        git.commit_all("initial");
+        git.write("a.txt", "two\n");
+        h.open(vec![crate::mockapp::repo("r", git.path())]);
+        h.state().root.lock().unwrap().as_mut().unwrap().selected = Some("r".to_string());
+
+        let published = h.record(REPO_STATUS_EVENT);
+        let poll = || {
+            tauri::async_runtime::block_on(publish_repo(h.handle(), "r", git.path(), Publish::IfChanged));
+            published.lock().unwrap().len()
+        };
+
+        assert_eq!(poll(), 1, "a repo nobody has described yet is news");
+        assert_eq!(poll(), 1, "an unchanged repo was republished");
+
+        git.write("a.txt", "a longer second edit\n");
+        assert_eq!(poll(), 2, "an edit that moved no count went unreported");
+        assert_eq!(poll(), 2);
+    }
+
+    /// The batch half of the same promise: the rows hear from a poll only when
+    /// one of them changed, while a full sweep always answers whoever asked.
+    #[test]
+    fn a_poll_updates_the_rows_only_when_one_moved() {
+        let h = crate::mockapp::Harness::new("poll-rows");
+        let git = crate::testrepo::TempRepo::new("poll-rows");
+        let repos = vec![crate::mockapp::repo("r", git.path())];
+        h.open(repos.clone());
+
+        let swept = h.record(SWEEP_EVENT);
+        let run = |publish| {
+            assert!(h.state().sweep_gate.begin(false), "the last sweep did not let go");
+            tauri::async_runtime::block_on(sweep(h.handle().clone(), 1, repos.clone(), publish));
+            swept.lock().unwrap().len()
+        };
+
+        assert_eq!(run(Publish::Always), 1);
+        assert_eq!(run(Publish::IfChanged), 1, "an unchanged root was republished");
+        git.write("new.txt", "x\n");
+        assert_eq!(run(Publish::IfChanged), 2, "a new file went unreported");
+        assert_eq!(run(Publish::Always), 3, "a full sweep must always answer");
     }
 
     /// The bug, end to end through the real `AppState`: a sweep is in flight

@@ -45,7 +45,7 @@ losing track"* — that is the dog's entire job.
 - **Your git, not a reimplementation.** Corgit shells out to the git you already have, so
   your credential helpers, hooks and LFS keep working exactly as they do in the terminal.
 
-Windows-only for v1. The full design lives in **[docs/SPEC.md](docs/SPEC.md)**.
+Windows for v1; Linux support is in progress (SPEC §10). The full design lives in **[docs/SPEC.md](docs/SPEC.md)**.
 
 **Status: build step 9 of 10, plus what came after it.** Everything through branch switching
 and conflict detection works; the polish pass has landed (pins, filter, per-repo watchers,
@@ -94,6 +94,13 @@ required even though no C++ is written here. Installing the standalone Build Too
 any existing Visual Studio install untouched; adding the **Desktop development with C++**
 workload to Visual Studio instead works equally well.
 
+On Linux, Node, Git and stable Rust plus the GTK and WebKitGTK headers. On Fedora:
+
+```sh
+sudo dnf install webkit2gtk4.1-devel gtk3-devel librsvg2-devel openssl-devel gcc gcc-c++ make nodejs npm rustup
+rustup-init
+```
+
 ## Running
 
 ```sh
@@ -139,9 +146,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-These are exactly the two required CI checks: **Frontend** on Linux, **Backend** on Windows
-with clippy warnings denied. Windows because that is what v1 ships and what the code is
-written against. `cargo fmt` is deliberately not among them — the Rust is hand-formatted and
+These are what CI runs: **Frontend** on Linux, and **Backend** on both Windows and Linux, with
+clippy warnings denied. Both, because each platform compiles code the other does not. `cargo fmt` is deliberately not among them — the Rust is hand-formatted and
 the reasoning is recorded in `.github/workflows/ci.yml`.
 
 ## Measuring
@@ -268,10 +274,10 @@ scripts/
 - **Every repo is watched, working tree included.** One recursive watcher per repo covers
   the tree and `.git` together: on Windows a subtree watch is a single handle no matter how
   deep the tree goes, so all 69 cost 17 ms to establish, 73 handles and 4.4 MB. SPEC §6 used
-  to say never watch the working tree, and that rule was reasoned about inotify — where a
-  recursive watch really does cost a descriptor per directory — so it now applies to the
-  Linux build (§10) and not to this one.
-- **The status sweep is a reconciliation pass, not the refresh mechanism.** Most 60 s ticks
+  to say never watch the working tree, and that rule was reasoned about inotify, where a
+  recursive watch really does cost a descriptor per directory. So on Linux one shared watcher
+  covers every `.git`, and a 5 s poll that publishes only changes covers the working trees.
+- **On Windows the status sweep is a reconciliation pass, not the refresh mechanism.** Most 60 s ticks
   cover only the repos no watcher would take (a network share, a linked worktree), which is
   usually none of them and costs nothing; every fifth tick is a full pass. Pinning is
   therefore about where a repo sits in the list, not how fast it updates — it still costs one

@@ -1042,12 +1042,20 @@ single handle *regardless of its depth* — so 77 repos cost 77 handles, not 77 
 directory beneath them. Measured over the 69-repo bench root: **17.3 ms to establish all of
 them, +73 handles, +4.4 MB** — nothing against §1's 150 MB.
 
-**Where it does not, watch `.git/HEAD`, `.git/refs/**`, `.git/index` only**, and leave
-working-tree changes to the sweep. This is the original v1 rule and it stays correct on
-inotify platforms, where a recursive watch costs one descriptor per directory and 77 trees
-means 77 `node_modules` and a blown `max_user_watches`. Linux is a v2 deliverable (§10);
-this is one of the places the two platforms genuinely differ rather than one being a
-portable subset of the other.
+**Where it does not, watch `.git` and `.git/refs/**` only, and poll for the rest.** This is
+Linux. A recursive inotify watch costs one descriptor per directory, so 77 trees means 77
+`node_modules` and a blown `max_user_watches`. Two consequences, both easy to get wrong:
+
+- **One watcher shared by every repo, not one each.** inotify *instances* are capped per user
+  too — 128 by default, shared with the whole desktop — so a watcher per repo runs out at a
+  root size this app is built for. Events are traced back to their repo by path.
+- **A repo watched only in `.git` is not a watched repo.** The reasoning below that lets a
+  tick skip watched repos assumes the working tree is covered. Applied here it would leave
+  an edit unseen until the five-minute reconcile, so on Linux every tick covers every repo —
+  see *The poll* below.
+
+This is one of the places the two platforms genuinely differ rather than one being a portable
+subset of the other.
 
 **Why this is worth the asymmetry.** The status sweep costs one `git status` process per
 repo, and process creation — not git — is 85–95 % of that. Measured on the bench machine: a
@@ -1096,7 +1104,7 @@ repos.
 | Network | No | Yes |
 | Cost | ~60–340 ms/repo, almost all of it process creation | ~0.5–2 s/repo |
 | Detects | dirty, staged, conflicted, branch, **ahead** | **behind** |
-| Interval | 60 s unwatched-only, full pass every 5th tick | 5–10 min, jittered |
+| Interval | Windows: 60 s unwatched-only, full pass every 5th tick. Linux: ~5 s, every repo | 5–10 min, jittered |
 | Concurrency | 8 | 4 |
 | Runs when unfocused | No | No |
 
@@ -1111,6 +1119,29 @@ no cache write. Every fifth tick is a full pass over every repo, which is the on
 still costs 69 processes and is why it happens every five minutes rather than every
 minute. An unwatchable repo is not made to wait for that: it is on the 60 s cadence it
 always had.
+
+**The poll (Linux).** With nothing watching the working trees, the sweep is the refresh
+mechanism again, so it runs every **5 s** over every repo while the window is focused. What
+makes that reasonable is the same measurement that ruled it out on Windows: a process costs
+~1 ms there, not ~85. Measured over 77 clones on Fedora 45 (8 cores, repos on tmpfs):
+**~54 ms a pass** against §1's 300 ms, and about 9 % of one core while focused, debug build,
+git processes included. The figure to be wary of is 2.1 s for the same 77 repos straight after
+cloning: files written in the same instant as the index have to be re-read by every `git
+status` until something refreshes that index, and `--no-optional-locks` means Corgit never
+does.
+
+- **It publishes only what changed.** An unchanged root gets no event and no cache write. For
+  the selected repo that comparison includes each listed file's modification time and size,
+  because an edit to an already-modified file moves no count and still makes the open diff
+  stale. This is not an optimisation: a `status:repo` reloads the graph from its first page
+  (§5.3), so an unconditional one would throw the user out of history they had scrolled to,
+  every five seconds.
+- **It backs off from a slow root.** The gap is ten times what the last sweep cost, never
+  under 5 s nor over the sweep interval, so polling never holds the 8-process cap (§7) for
+  much more than a tenth of the time.
+
+Full sweeps — opening a root, focus gain, the end of a fetch — are unchanged and always
+publish.
 
 **A sweep that covered the selected repo republishes it in full.** The sweep's own event
 carries counts, which is all the rows need; the middle pane's file list and the open diff
@@ -1601,17 +1632,23 @@ Rules:
 
 ## 10. Platforms
 
-**v1 targets Windows.** Linux is a v2 deliverable, not a v1 constraint.
+**Windows ships; Linux is in progress.** It builds, passes the same checks and is gated in CI
+(`Backend (Linux)`), but is not released yet.
 
 The code stays **portable by construction** — no Win32 APIs, no hardcoded path separators,
-no shelling to `cmd`, all paths via `PathBuf`. Tauri gives cross-platform packaging for
-free when the time comes.
+no shelling to `cmd`, all paths via `PathBuf`. The one deliberate divergence is how repos are
+refreshed (§6).
 
-The deferred cost is real and is why it waits: Linux renders in WebKitGTK rather than
-Chromium, so large-DOM performance and CSS behaviour differ from the Windows build and need
-a real Linux box to verify. Packaging (AppImage/deb) is additional work.
+Still to do before a Linux release:
 
-Practical implication for v2: keep graph row counts capped aggressively (§5.3) — WebKitGTK
+- **Desktop integration** — *Open in Terminal* starts a shell with no window, and *Reveal*
+  opens the folder without selecting the file.
+- **Verifying the UI in WebKitGTK**, which is not Chromium: large-DOM performance, CSS, and
+  the custom title bar (§4.1) under Wayland.
+- **Packaging** — `.rpm` first, then `.deb`. AppImage last: it sets library paths that every
+  child process inherits, and here those children are the user's own git and its hooks.
+
+Practical implication: keep graph row counts capped aggressively (§5.3) — WebKitGTK
 is slower than Chromium at large DOM.
 
 ---

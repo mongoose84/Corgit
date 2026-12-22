@@ -85,7 +85,7 @@ impl Harness {
     }
 
     /// Every payload emitted under `event` from now on, as raw JSON.
-    fn record(&self, event: &str) -> Arc<Mutex<Vec<serde_json::Value>>> {
+    pub(crate) fn record(&self, event: &str) -> Arc<Mutex<Vec<serde_json::Value>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         self.app.listen_any(event, move |event| {
@@ -252,4 +252,37 @@ fn a_root_pushed_off_the_recent_list_loses_its_cache_file() {
     let file = |root: &Path| cache_dir.join(format!("{}.json", crate::cache::hash_root(root)));
     assert!(!file(&oldest).exists(), "a root off the recent list kept its cache file");
     assert!(file(&newest).exists(), "a recent root lost its cache file");
+}
+
+/// The shared `.git` watcher end to end (§6): real inotify, real git. Two repos
+/// because attribution is the part a single one cannot test — one watcher
+/// serves both, and only the repo that was touched may be read.
+///
+/// Not on Windows, where `sync` sets up a watcher per repo instead.
+#[cfg(not(windows))]
+#[test]
+fn a_commit_is_noticed_in_the_repo_it_landed_in() {
+    let h = Harness::new("shared-watch");
+    let (touched, idle) = (TempRepo::new("shared-watch-a"), TempRepo::new("shared-watch-b"));
+    h.open(vec![repo("touched", touched.path()), repo("idle", idle.path())]);
+    crate::sync_watchers(h.handle());
+    assert!(h.state().root.lock().unwrap().as_ref().unwrap().unwatched.is_empty());
+
+    let published = h.record(crate::sweep::REPO_STATUS_EVENT);
+    touched.git(&["commit", "--quiet", "--allow-empty", "--message", "from a terminal"]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while published.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "a commit made outside Corgit was never noticed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(published.lock().unwrap().iter().all(|event| event["repoId"] == "touched"));
+
+    // A repo dropped from the root is no longer listened to.
+    h.open(vec![repo("idle", idle.path())]);
+    crate::sync_watchers(h.handle());
+    published.lock().unwrap().clear();
+    touched.git(&["commit", "--quiet", "--allow-empty", "--message", "nobody is watching"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(published.lock().unwrap().is_empty(), "a repo no longer in the root was still read");
 }
