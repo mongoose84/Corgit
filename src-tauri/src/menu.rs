@@ -150,9 +150,6 @@ pub fn publish_pane_visibility(app: AppHandle) {
 /// to. The folder is created eagerly rather than assumed: on a clean install
 /// nothing has been logged yet, and a menu item that opens nothing reads as
 /// broken rather than as "no problems so far".
-///
-/// Shells out the same way `open_in_vscode` does, and is `cfg`-gated for the
-/// same reason (§10) — there is no portable "reveal this folder".
 fn open_log_folder(app: &AppHandle) {
     let Ok(dir) = app.path().app_log_dir() else {
         log::warn!("no log directory to open");
@@ -163,10 +160,7 @@ fn open_log_folder(app: &AppHandle) {
         return;
     }
 
-    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    // `explorer` exits non-zero even when it succeeds, so the spawn is all
-    // that can be checked here — the status is deliberately not waited on.
-    if let Err(err) = std::process::Command::new(opener).arg(&dir).spawn() {
+    if let Err(err) = crate::open_folder(&dir) {
         log::warn!("could not open the log folder ({err})");
     }
 }

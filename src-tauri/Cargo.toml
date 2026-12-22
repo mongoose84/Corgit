@@ -41,6 +41,12 @@ notify-debouncer-mini = "0.4"
 tauri-plugin-log = "2.9.0"
 log = "0.4.33"
 
+# *Reveal in File Manager* is a D-Bus call on Linux (`desktop.rs`). Already in the
+# tree — tauri-plugin-single-instance is built on it — so this names a crate
+# rather than adding one.
+[target.'cfg(not(windows))'.dependencies]
+zbus = "5.9"
+
 [dev-dependencies]
 # `tauri::test::mock_app` — tests that need a real `AppHandle` (`mockapp.rs`).
 # Dev-only: resolver 2 keeps the feature out of the shipped build.

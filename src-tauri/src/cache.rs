@@ -64,9 +64,12 @@ pub struct RootCache {
 /// a spread across sibling paths, not collision resistance against an
 /// adversary. A cache file is not a security boundary.
 pub fn hash_root(root: &Path) -> String {
-    // Lower-cased so the same folder reached with different casing — which
-    // Windows treats as identical — still hits one file.
-    let key = root.to_string_lossy().to_lowercase();
+    // Lower-cased on Windows so the same folder reached with different casing —
+    // which Windows treats as identical — still hits one file. Nowhere else:
+    // on Linux `Code` and `code` are two folders, and one key for both would
+    // have each overwrite the other's pins.
+    let key = root.to_string_lossy();
+    let key = if cfg!(windows) { key.to_lowercase() } else { key.into_owned() };
 
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.as_bytes() {
@@ -270,6 +273,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[cfg(windows)]
     #[test]
     fn same_root_different_case_hashes_the_same() {
         let dir = TempDir::new("corgit-test-cache-case");
@@ -278,14 +282,25 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn roots_differing_only_in_case_are_different_roots() {
+        assert_ne!(hash_root(Path::new("/home/dev/Code")), hash_root(Path::new("/home/dev/code")));
+    }
+
     /// The point of the whole exercise: these two strings are the key, and a
     /// toolchain bump must not move them. If this test ever fails, every
     /// installed user's pins just became unreachable — the fix is to restore
     /// the constant, not to update the expectation.
     #[test]
     fn hash_root_is_pinned_to_known_answers() {
+        // Already lower-case, so the answer is the same on every platform.
+        assert_eq!(hash_root(Path::new(r"c:\dev\code")), "1e1d7bda2697f2ec");
+        assert_eq!(hash_root(Path::new(r"c:\dev\a")), "807c970460408824");
+        #[cfg(windows)]
         assert_eq!(hash_root(Path::new(r"C:\dev\code")), "1e1d7bda2697f2ec");
-        assert_eq!(hash_root(Path::new(r"C:\dev\a")), "807c970460408824");
+        #[cfg(not(windows))]
+        assert_eq!(hash_root(Path::new("/home/dev/Code")), "9292fdba9b6339c7");
     }
 
     /// Sibling paths differing in one byte must not land in one file. FNV-1a
@@ -325,6 +340,7 @@ mod tests {
     /// The recent list is stored as whatever casing the folder was opened
     /// with; the key is case-folded. Matching on anything but the key would
     /// throw away the open root's own cache.
+    #[cfg(windows)]
     #[test]
     fn prune_matches_roots_by_key_not_by_spelling() {
         let dir = TempDir::new("corgit-test-cache-prune-case");
