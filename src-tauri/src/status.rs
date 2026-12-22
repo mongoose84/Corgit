@@ -159,10 +159,6 @@ pub struct FileChanges {
     pub conflicted: Vec<FileEntry>,
 }
 
-pub async fn query_files(repo: &Path) -> Result<FileChanges, String> {
-    Ok(parse_files(&read_status(repo).await?))
-}
-
 fn parse_files(raw: &str) -> FileChanges {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();

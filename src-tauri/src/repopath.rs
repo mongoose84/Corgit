@@ -35,7 +35,7 @@ mod tests {
     use super::*;
 
     fn root() -> &'static Path {
-        Path::new(r"C:\dev\code\repo")
+        Path::new(if cfg!(windows) { r"C:\dev\code\repo" } else { "/home/dev/code/repo" })
     }
 
     /// What `git status` actually sends — forward slashes on every platform.
@@ -50,25 +50,43 @@ mod tests {
     /// discards the repo root entirely.
     #[test]
     fn an_absolute_path_is_refused() {
-        assert!(join(root(), r"C:\Windows\win.ini").is_err());
         assert!(join(root(), "/etc/hosts").is_err());
+    }
+
+    /// Including the one that starts inside and walks out, which is the shape
+    /// a prefix check (`starts_with(root)`) on the joined path would miss —
+    /// `/home/dev/code/repo/a/../../x` starts with the root and is not under it.
+    #[test]
+    fn a_parent_step_is_refused_wherever_it_appears() {
+        assert!(join(root(), "../secret").is_err());
+        assert!(join(root(), "a/../../x").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_absolute_path_is_refused() {
+        assert!(join(root(), r"C:\Windows\win.ini").is_err());
         assert!(join(root(), r"\\server\share\f").is_err());
+        assert!(join(root(), r"..\secret").is_err());
     }
 
     /// The two Windows forms that are not absolute and escape anyway —
     /// neither looks like an absolute path to anyone checking for `C:\`.
+    #[cfg(windows)]
     #[test]
     fn a_root_relative_or_drive_relative_path_is_refused() {
         assert!(join(root(), r"\Windows\win.ini").is_err());
         assert!(join(root(), "C:Windows").is_err());
     }
 
-    /// Including the one that starts inside and walks out, which is the shape
-    /// a prefix check (`starts_with(root)`) on the joined path would miss —
-    /// `C:\dev\code\repo\a\..\..\x` starts with the root and is not under it.
+    /// The reason the two tests above are Windows-only rather than refused
+    /// everywhere: off Windows a backslash or a colon is an ordinary character
+    /// in a file name, git reports such a file as a row, and refusing it would
+    /// make that row's diff an error.
+    #[cfg(not(windows))]
     #[test]
-    fn a_parent_step_is_refused_wherever_it_appears() {
-        assert!(join(root(), r"..\secret").is_err());
-        assert!(join(root(), "a/../../x").is_err());
+    fn a_backslash_is_part_of_the_name_off_windows() {
+        assert_eq!(join(root(), r"C:\odd").unwrap(), root().join(r"C:\odd"));
+        assert_eq!(join(root(), r"..\odd").unwrap(), root().join(r"..\odd"));
     }
 }

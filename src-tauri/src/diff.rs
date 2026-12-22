@@ -87,7 +87,7 @@ pub struct DiffLine {
 }
 
 /// The one entry point. `path` is repo-relative and forward-slashed, exactly as
-/// `status::query_files` and `graph::details` hand it to the frontend.
+/// `status::query_with_files` and `graph::details` hand it to the frontend.
 pub async fn file(repo: &Path, path: &str, source: &DiffSource) -> Result<FileDiff, String> {
     if matches!(source, DiffSource::Untracked) {
         return read_untracked(repo, path).await;
