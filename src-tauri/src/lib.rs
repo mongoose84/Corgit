@@ -559,15 +559,19 @@ fn repo_path<R: Runtime>(app: &AppHandle<R>, repo_id: &str) -> Result<PathBuf, S
 async fn repo_files(repo_id: String, app: AppHandle) -> Result<FileChanges, String> {
     let path = repo_path(&app, &repo_id)?;
     let _read_guard = app.state::<AppState>().write_queues.read(&repo_id).await;
-    let (status, files) = status::query_with_files(&path).await?;
+    let read = status::query_with_files(&path).await;
 
     // The baseline the next poll compares against. Without it the first poll
     // after every selection would find nothing to compare with, publish, and
-    // reload a graph the user may already have scrolled.
-    let shown = sweep::Shown::new(&repo_id, &path, &status, &files);
+    // reload a graph the user may already have scrolled. A failure is a
+    // baseline like any other: the caller is about to be told of it.
+    let shown = match &read {
+        Ok((status, files)) => sweep::Shown::new(&repo_id, &path, status, files),
+        Err(err) => sweep::Shown::failed(&repo_id, err),
+    };
     *app.state::<AppState>().shown.lock().expect("shown mutex poisoned") = Some(shown);
 
-    Ok(files)
+    read.map(|(_, files)| files)
 }
 
 #[tauri::command]

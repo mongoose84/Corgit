@@ -5,9 +5,10 @@
 //! "don't flash a console window" flag.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -162,7 +163,7 @@ pub async fn probe() -> GitInfo {
     // be fatal, and the read binary is derived from it.
     // `--version` needs no repo, so any working directory will do.
     let Ok(output) =
-        run_in(&binaries().write, Path::new("."), &["--version"], None, &[], PROBE_TIMEOUT).await
+        run_in(&binaries().write, Path::new("."), &["--version"], None, &[], PROBE_TIMEOUT, None).await
     else {
         return GitInfo::default();
     };
@@ -221,7 +222,41 @@ pub async fn read(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     let mut full = Vec::with_capacity(args.len() + READ_CONFIG.len());
     full.extend_from_slice(READ_CONFIG);
     full.extend_from_slice(args);
-    run_in(&binaries().read, cwd, &full, None, &[], READ_TIMEOUT).await
+    static FAILURES: OnceLock<ReadFailures> = OnceLock::new();
+    let failures = FAILURES.get_or_init(ReadFailures::default);
+    run_in(&binaries().read, cwd, &full, None, &[], READ_TIMEOUT, Some(failures)).await
+}
+
+/// The last failure logged for each repo and subcommand, so a read that fails
+/// the same way every time is one line in the log and not one per sweep (§13).
+///
+/// The Linux poll (§6) asks every repo for its status every few seconds, and
+/// the log keeps 40 kB and no older file. One repo git refuses to read would
+/// push out everything else in it within minutes — losing the history by
+/// recording it. Reads only: a write happens because somebody asked for it,
+/// and a push that failed twice is two events.
+///
+/// Keyed by subcommand rather than by the full argv, which can carry a commit
+/// hash and would grow for as long as the app runs.
+#[derive(Default)]
+struct ReadFailures(Mutex<HashMap<(PathBuf, String), String>>);
+
+impl ReadFailures {
+    /// Records how a read went — `None` for success — and returns whether that
+    /// is a failure the log does not already end on. Success forgets, so a repo
+    /// that recovers and breaks again is logged again.
+    fn is_news(&self, cwd: &Path, args: &[&str], failure: Option<&str>) -> bool {
+        let subcommand = args.get(READ_CONFIG.len()).copied().unwrap_or_default();
+        let key = (cwd.to_path_buf(), subcommand.to_string());
+        let mut last = self.0.lock().expect("read failures mutex poisoned");
+        match failure {
+            Some(line) => last.insert(key, line.to_string()).as_deref() != Some(line),
+            None => {
+                last.remove(&key);
+                false
+            }
+        }
+    }
 }
 
 /// Named and tested for the same reason `commit.rs`'s flag constants are: both
@@ -254,7 +289,7 @@ pub const END_OF_OPTIONS: &str = "--end-of-options";
 /// For a command that talks to a remote use [`write_network`] instead: same
 /// binary, different budget for how long it is allowed to say nothing.
 pub async fn write(cwd: &Path, args: &[&str]) -> Result<Output, String> {
-    run_in(&binaries().write, cwd, args, None, &[], LOCAL_WRITE_TIMEOUT).await
+    run_in(&binaries().write, cwd, args, None, &[], LOCAL_WRITE_TIMEOUT, None).await
 }
 
 /// Like [`write`], but for a command that reaches the network — fetch, pull,
@@ -262,14 +297,14 @@ pub async fn write(cwd: &Path, args: &[&str]) -> Result<Output, String> {
 /// hang that actually happens in practice, and it deserves a far tighter leash
 /// than a commit whose pre-commit hook is running tests.
 pub async fn write_network(cwd: &Path, args: &[&str]) -> Result<Output, String> {
-    run_in(&binaries().write, cwd, args, None, &[], NETWORK_TIMEOUT).await
+    run_in(&binaries().write, cwd, args, None, &[], NETWORK_TIMEOUT, None).await
 }
 
 /// Like [`write`], but pipes `input` to the child's stdin — `git commit -F -`
 /// takes its message this way specifically to avoid arg-escaping pain (§8.6).
 /// Commit is the hook-firing command, so this takes the local-write budget.
 pub async fn write_stdin(cwd: &Path, args: &[&str], input: &str) -> Result<Output, String> {
-    run_in(&binaries().write, cwd, args, Some(input), &[], LOCAL_WRITE_TIMEOUT).await
+    run_in(&binaries().write, cwd, args, Some(input), &[], LOCAL_WRITE_TIMEOUT, None).await
 }
 
 /// Like [`write`], but with `envs` set on the child — the background fetch
@@ -281,7 +316,7 @@ pub async fn write_noninteractive(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<Output, String> {
-    run_in(&binaries().write, cwd, args, None, envs, NETWORK_TIMEOUT).await
+    run_in(&binaries().write, cwd, args, None, envs, NETWORK_TIMEOUT, None).await
 }
 
 async fn run_in(
@@ -291,6 +326,7 @@ async fn run_in(
     stdin: Option<&str>,
     envs: &[(&str, &str)],
     budget: Duration,
+    failures: Option<&ReadFailures>,
 ) -> Result<Output, String> {
     // Held for the lifetime of the child process, not just the spawn.
     let _permit = inflight()
@@ -383,8 +419,12 @@ async fn run_in(
     // Corgit actually ran is what you came looking for. The user-facing ring
     // (`problems.rs`) is fed from where an error is returned instead, and so
     // stays free of failures nobody needed to know about.
-    if !output.ok {
-        log::warn!("{}", non_zero_line(args, cwd, &output.stderr));
+    //
+    // The one exception is a read repeating itself — see `ReadFailures`.
+    let failure = (!output.ok).then(|| non_zero_line(args, cwd, &output.stderr));
+    let news = failures.map_or(true, |seen| seen.is_news(cwd, args, failure.as_deref()));
+    if let (Some(line), true) = (failure, news) {
+        log::warn!("{line}");
     }
 
     Ok(output)
@@ -490,6 +530,29 @@ mod tests {
     fn a_logged_kill_never_carries_a_credential() {
         let line = killed_line(&["fetch", "https://tok@host/r.git"], Path::new("C:/repo"), NETWORK_TIMEOUT);
         assert!(!line.contains("tok@"), "{line}");
+    }
+
+    /// What keeps one broken repo from filling the log by itself, and what must
+    /// still get through: another repo, another error, and the same error after
+    /// a recovery.
+    #[test]
+    fn a_read_failing_the_same_way_is_logged_once() {
+        let seen = ReadFailures::default();
+        let (a, b) = (Path::new("C:/a"), Path::new("C:/b"));
+        let status = [READ_CONFIG, &["status"]].concat();
+        let log = [READ_CONFIG, &["log"]].concat();
+
+        assert!(seen.is_news(a, &status, Some("boom")));
+        assert!(!seen.is_news(a, &status, Some("boom")), "the same failure was logged again");
+        assert!(seen.is_news(b, &status, Some("boom")));
+        assert!(seen.is_news(a, &status, Some("bang")));
+
+        // Another command succeeding says nothing about this one.
+        assert!(!seen.is_news(a, &log, None));
+        assert!(!seen.is_news(a, &status, Some("bang")));
+
+        assert!(!seen.is_news(a, &status, None), "a success is not a failure to log");
+        assert!(seen.is_news(a, &status, Some("bang")), "a repo that broke again went unlogged");
     }
 
     /// A token in the username slot is still a token.
