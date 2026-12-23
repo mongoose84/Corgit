@@ -274,8 +274,8 @@
     // beats offering something that misbehaves at three files.
     if (paths.length === 1) {
       items.push({
-        label: 'Reveal in File Explorer',
-        onSelect: () => void repos.revealInExplorer(paths[0]),
+        label: 'Reveal in File Manager',
+        onSelect: () => void repos.revealInFileManager(paths[0]),
       });
     }
 

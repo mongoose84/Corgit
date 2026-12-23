@@ -3,7 +3,7 @@
 //! Every path a file row carries is relative to its repo — it came out of
 //! `git status` — and three commands join one onto the repo root: the
 //! untracked-file diff (which *reads the file and returns its contents*),
-//! Open in VS Code, and Reveal in File Explorer. `Path::join` is the wrong tool
+//! Open in VS Code, and Reveal in File Manager. `Path::join` is the wrong tool
 //! for that on its own: an absolute argument *replaces* the base rather than
 //! extending it, and on Windows so does a root-relative one (`\Windows\x`
 //! keeps only the drive) or a drive-relative one (`C:x`). `..` needs no special

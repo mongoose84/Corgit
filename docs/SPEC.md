@@ -669,7 +669,7 @@ Changes (14)                [+ stage all]
   files…* in *Changes* only, dropping untracked rows and saying so when it does (git
   rejects a pathspec list wholesale, so one `?` row would take the whole discard down with
   it); *Delete N files…* for whatever untracked rows the selection holds, as its own entry
-  under its own verb; *Reveal in File Explorer* on a single row only, because `explorer
+  under its own verb; *Reveal in File Manager* on a single row only, because `explorer
   /select,` takes
   one path and N files would mean N windows rather than one window with them all picked
   out. A file that no longer exists — a `D` row — reveals the nearest folder that does,
@@ -743,7 +743,7 @@ Changes (312)
               ┌──────────────────────────────────┐
               │ Stage 1 file                     │
               │ Delete 1 file…                   │
-              │ Reveal in File Explorer          │
+              │ Reveal in File Manager           │
               │ ──────────────────────────────   │
               │ Ignore index.js                  │  → /node_modules/react/index.js
               │ Ignore *.js                      │  → *.js
@@ -1639,10 +1639,21 @@ The code stays **portable by construction** — no Win32 APIs, no hardcoded path
 no shelling to `cmd`, all paths via `PathBuf`. The one deliberate divergence is how repos are
 refreshed (§6).
 
+**Handing off to the desktop** is per-platform code (`desktop.rs` for Linux), because Linux
+has no single answer:
+
+- *Open in Terminal* asks `xdg-terminal-exec` first, which is the user's own choice, then
+  tries the terminals desktops ship.
+- *Reveal in File Manager* selects the file through `org.freedesktop.FileManager1`, and opens
+  the folder where no file manager answers.
+- *Open in VS Code* accepts the packaged, Flatpak and VSCodium commands.
+- None found is an error in the banner (§13), never a click that does nothing.
+
+Paths are case-sensitive off Windows, so a root's cache and pins key is lower-cased on
+Windows only (§9.5).
+
 Still to do before a Linux release:
 
-- **Desktop integration** — *Open in Terminal* starts a shell with no window, and *Reveal*
-  opens the folder without selecting the file.
 - **Verifying the UI in WebKitGTK**, which is not Chromium: large-DOM performance, CSS, and
   the custom title bar (§4.1) under Wayland.
 - **Packaging** — `.rpm` first, then `.deb`. AppImage last: it sets library paths that every

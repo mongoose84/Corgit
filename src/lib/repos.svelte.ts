@@ -883,25 +883,27 @@ export class RepoStore {
   }
 
   /** Right-click → Open in Terminal (§5.1). Fire-and-forget, like
-   *  `openInVSCode` — nothing in Corgit's own state changes because of it. */
+   *  `openInVSCode` — nothing in Corgit's own state changes because of it — and
+   *  like it, a failure is raised: on Linux "no terminal found" is an ordinary
+   *  answer, and a console warning is a click that did nothing (§13). */
   async openInTerminal(id: string): Promise<void> {
     try {
       await invoke('open_in_terminal', { repoId: id });
     } catch (err) {
-      console.warn('corgit: could not open a terminal', err);
+      notices.raise(id, 'Open in Terminal', String(err));
     }
   }
 
-  /** A file row's right-click ▸ Reveal in File Explorer (§5.2). Always the
+  /** A file row's right-click ▸ Reveal in File Manager (§5.2). Always the
    *  selected repo — the file lists only ever show that one — and
    *  fire-and-forget like `openInTerminal`: nothing in Corgit's own state
    *  changes because a shell window opened, and a failure here has no place in
    *  the error banner, which is about operations the user asked git for. */
-  async revealInExplorer(path: string): Promise<void> {
+  async revealInFileManager(path: string): Promise<void> {
     const id = this.selectedId;
     if (!id) return;
     try {
-      await invoke('reveal_in_explorer', { repoId: id, path });
+      await invoke('reveal_in_file_manager', { repoId: id, path });
     } catch (err) {
       console.warn('corgit: could not reveal the file', err);
     }

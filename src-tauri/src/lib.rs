@@ -3,6 +3,8 @@ mod bulk;
 mod branch;
 mod cache;
 mod commit;
+#[cfg(not(windows))]
+mod desktop;
 mod diff;
 mod discovery;
 mod fetchsweep;
@@ -786,7 +788,7 @@ async fn open_in_vscode(
             .to_string()
     })?);
     #[cfg(not(windows))]
-    let mut command = tokio::process::Command::new("code");
+    let mut command = tokio::process::Command::new(desktop::vscode()?);
 
     command.arg(&path);
 
@@ -823,8 +825,9 @@ async fn open_in_vscode(
 async fn open_in_terminal(repo_id: String, app: AppHandle) -> Result<(), String> {
     let path = repo_path(&app, &repo_id)?;
 
-    let mut command = if cfg!(windows) {
-        match windows_terminal_on_path() {
+    #[cfg(windows)]
+    {
+        let mut command = match windows_terminal_on_path() {
             // `wt -d <path>` opens straight into the repo; no separate `cd`.
             Some(wt) => {
                 let mut command = tokio::process::Command::new(wt);
@@ -836,22 +839,20 @@ async fn open_in_terminal(repo_id: String, app: AppHandle) -> Result<(), String>
                 command.arg("/K").current_dir(&path);
                 command
             }
-        }
-    } else {
-        let mut command = tokio::process::Command::new("sh");
-        command.current_dir(&path);
-        command
-    };
+        };
 
-    command
-        .spawn()
-        .map_err(|err| format!("could not open a terminal: {err}"))?;
-    Ok(())
+        command
+            .spawn()
+            .map_err(|err| format!("could not open a terminal: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    desktop::open_terminal(&path)
 }
 
-/// Right-click ▸ Reveal in File Explorer on a file row (§5.2). Fire-and-forget
-/// like `open_in_terminal`, and `cfg`-gated for the same reason as `menu.rs`'s
-/// log folder — there is no portable "reveal this file".
+/// Right-click ▸ Reveal in File Manager on a file row (§5.2). Fire-and-forget
+/// like `open_in_terminal`, and `cfg`-gated because there is no portable "reveal
+/// this file" — `desktop.rs` is the Linux half.
 ///
 /// `path` is repo-relative, straight off `git status`, so the repo root is what
 /// turns it into something the shell can open — the same `repopath::join`
@@ -863,12 +864,16 @@ async fn open_in_terminal(repo_id: String, app: AppHandle) -> Result<(), String>
 /// the nearest ancestor that does exist — worst case the repo root, which is
 /// always there.
 #[tauri::command]
-async fn reveal_in_explorer(repo_id: String, path: String, app: AppHandle) -> Result<(), String> {
+async fn reveal_in_file_manager(repo_id: String, path: String, app: AppHandle) -> Result<(), String> {
     let root = repo_path(&app, &repo_id)?;
     let target = repopath::join(&root, &path)?;
 
     if target.exists() {
-        return reveal_existing(&target);
+        // Off the async workers: on Linux this waits for a file manager to
+        // start and answer (`desktop::reveal`).
+        return tauri::async_runtime::spawn_blocking(move || reveal_existing(&target))
+            .await
+            .map_err(|err| format!("could not show the file: {err}"))?;
     }
 
     let fallback = target
@@ -912,28 +917,20 @@ fn reveal_existing(target: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not open File Explorer: {err}"))
 }
 
-/// No portable "select this file" (§10) — the containing folder is as close as
-/// this gets off Windows, and v1 ships Windows.
-#[cfg(not(windows))]
-fn reveal_existing(target: &Path) -> Result<(), String> {
-    open_folder(target.parent().unwrap_or(target))
-}
-
-fn open_folder(dir: &Path) -> Result<(), String> {
+#[cfg(windows)]
+pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
     // Same separator trap as `reveal_existing`, and the fallback path is the
     // one most likely to carry a slash: it is an ancestor of a git-reported
     // path. Explorer takes a mixed-separator folder to mean Documents.
-    #[cfg(windows)]
-    let (opener, arg) = ("explorer", explorer_arg(dir));
-    #[cfg(not(windows))]
-    let (opener, arg) = ("xdg-open", dir.display().to_string());
-
-    std::process::Command::new(opener)
-        .arg(arg)
+    std::process::Command::new("explorer")
+        .arg(explorer_arg(dir))
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("could not open the folder: {err}"))
 }
+
+#[cfg(not(windows))]
+use desktop::{open_folder, reveal as reveal_existing};
 
 /// Resolve a bare program name against `PATH` the way a shell would, trying
 /// each `PATHEXT` extension in turn.
@@ -1000,14 +997,6 @@ fn windows_terminal_on_path() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join("wt.exe"))
         .find(|candidate| candidate.is_file())
-}
-
-/// Only Windows has Windows Terminal to look for (§10 — the `not(windows)`
-/// half exists purely so `open_in_terminal` above can call this
-/// unconditionally rather than branching on `cfg!` around the call itself).
-#[cfg(not(windows))]
-fn windows_terminal_on_path() -> Option<PathBuf> {
-    None
 }
 
 /// Pin/unpin a repo (§5.1) — persisted immediately, same reasoning as
@@ -1807,7 +1796,7 @@ pub fn run() {
             delete_branch,
             open_in_vscode,
             open_in_terminal,
-            reveal_in_explorer,
+            reveal_in_file_manager,
             toggle_pin,
             clear_pins,
             set_selected_repo,
