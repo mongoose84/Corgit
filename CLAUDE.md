@@ -148,10 +148,11 @@ still available in a details view (§13). Do not truncate stderr at the boundary
 
 ## CI
 
-Two required checks on `main`: **Frontend** (Linux — `npm ci`, check, test, `vite build`)
-and **Backend** (Windows — clippy with `-D warnings`, `cargo test`). **Backend (Linux)** runs
-the same two commands, because each platform compiles `#[cfg]` arms the other never sees.
-Whether it is *required* is a branch-protection setting on GitHub, not something in this repo.
+Three required checks on `main`: **Frontend** (Linux — `npm ci`, check, test, `vite build`),
+**Backend** (Windows — clippy with `-D warnings`, `cargo test`) and **Backend (Linux)**, which
+runs the same two commands, because each platform compiles `#[cfg]` arms the other never sees.
+The list lives in the `main` ruleset on GitHub, by job name: renaming a job in `ci.yml` without
+updating it there leaves every PR waiting for a check that no longer reports.
 
 The backend job is dominated by compiling ~506 crates: ~3 min cold, ~25 s warm. The
 `Swatinem/rust-cache` step is the only thing that matters for its runtime, and it can only

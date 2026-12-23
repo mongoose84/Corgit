@@ -164,7 +164,14 @@ async fn read_untracked(repo: &Path, path: &str) -> Result<FileDiff, String> {
 
     // Checked before reading, not after: the line cap below would still mean
     // pulling a 2 GB build artefact through memory first.
+    //
+    // And a regular file only, because the size is a promise nothing else
+    // keeps: git lists an untracked symlink whatever it points at, and one to
+    // `/dev/zero` reports 0 bytes and then never stops, while one to a pipe
+    // blocks forever. `metadata` follows the link, so a link to an ordinary
+    // file still opens.
     match tokio::fs::metadata(&full).await {
+        Ok(meta) if !meta.is_file() => return Err(format!("{path} is not a regular file")),
         Ok(meta) if meta.len() > MAX_UNTRACKED_BYTES => {
             return Ok(FileDiff { path: path.to_string(), truncated: true, ..FileDiff::default() });
         }
@@ -510,6 +517,22 @@ mod tests {
         let result = file(repo.path(), &outside.to_string_lossy(), &DiffSource::Untracked).await;
 
         assert!(result.is_err(), "read a file outside the repo: {result:?}");
+    }
+
+    /// `/dev/null` stands in for `/dev/zero`: the same kind of file to the check,
+    /// and one that ends, so losing the check fails this test instead of
+    /// eating the machine's memory. The ordinary link pins the other side.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untracked_link_to_a_device_is_refused() {
+        let repo = TempRepo::new("diff-device");
+        repo.write("real.txt", "hello\n");
+        std::os::unix::fs::symlink("/dev/null", repo.path().join("device")).unwrap();
+        std::os::unix::fs::symlink("real.txt", repo.path().join("link")).unwrap();
+
+        let device = file(repo.path(), "device", &DiffSource::Untracked).await;
+        assert!(device.is_err(), "read a device as if it were a file: {device:?}");
+        assert_eq!(file(repo.path(), "link", &DiffSource::Untracked).await.unwrap().insertions, 1);
     }
 
     /// The same `--output=<path>` hole as `graph::details`, reached from

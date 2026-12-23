@@ -538,9 +538,18 @@ pub(crate) fn poll_interval(last_sweep: Duration, ceiling: Duration) -> Duration
 /// carries its modification time and size too — what git's own index compares
 /// before it will read a file. Reading contents instead would be certain, and
 /// would cost a read of every changed file every few seconds.
+///
+/// A failure is something the frontend was told too, so it is remembered the
+/// same way. A repo git refuses to read — "dubious ownership" is the everyday
+/// case on Linux — fails identically on every poll, and is news only once.
 #[derive(PartialEq, Eq)]
 pub(crate) struct Shown {
     repo_id: String,
+    answer: Result<ShownFiles, String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ShownFiles {
     status: RepoStatus,
     files: FileChanges,
     stamps: Vec<Option<(SystemTime, u64)>>,
@@ -560,7 +569,12 @@ impl Shown {
             .flatten()
             .map(|entry| stamp(&entry.path))
             .collect();
-        Self { repo_id: repo_id.to_string(), status: status.clone(), files: files.clone(), stamps }
+        let answer = Ok(ShownFiles { status: status.clone(), files: files.clone(), stamps });
+        Self { repo_id: repo_id.to_string(), answer }
+    }
+
+    pub(crate) fn failed(repo_id: &str, err: &str) -> Self {
+        Self { repo_id: repo_id.to_string(), answer: Err(err.to_string()) }
     }
 }
 
@@ -709,10 +723,16 @@ async fn publish_repo<R: Runtime>(app: &AppHandle<R>, repo_id: &str, path: &Path
         (status::query(path).await, None)
     };
 
-    if let (Ok(status), Some(files)) = (&status, &files) {
-        let now = Some(Shown::new(repo_id, path, status, files));
+    if selected {
+        let now = match (&status, &files) {
+            (Ok(status), Some(files)) => Some(Shown::new(repo_id, path, status, files)),
+            (Err(err), _) => Some(Shown::failed(repo_id, err)),
+            // Not a state the read above produces for a selected repo, and
+            // `None` is the safe answer to it: it matches no baseline.
+            (Ok(_), None) => None,
+        };
         let mut shown = state.shown.lock().expect("shown mutex poisoned");
-        let same = *shown == now;
+        let same = now.is_some() && *shown == now;
         *shown = now;
         if same && publish == Publish::IfChanged {
             return;
@@ -930,6 +950,37 @@ mod tests {
         git.write("a.txt", "a longer second edit\n");
         assert_eq!(poll(), 2, "an edit that moved no count went unreported");
         assert_eq!(poll(), 2);
+    }
+
+    /// The same silence for a repo that keeps failing, and the way back out of
+    /// it. A corrupt index because it is the case that hurts: `git status`
+    /// fails while `git log` still works, so there is a graph on screen for a
+    /// repeated event to throw back to its first page.
+    #[test]
+    fn a_poll_reports_a_failure_once_and_then_the_recovery() {
+        let h = crate::mockapp::Harness::new("poll-failing");
+        let git = crate::testrepo::TempRepo::new("poll-failing");
+        git.write("a.txt", "one\n");
+        git.commit_all("initial");
+        h.open(vec![crate::mockapp::repo("r", git.path())]);
+        h.state().root.lock().unwrap().as_mut().unwrap().selected = Some("r".to_string());
+
+        let published = h.record(REPO_STATUS_EVENT);
+        let poll = || {
+            tauri::async_runtime::block_on(publish_repo(h.handle(), "r", git.path(), Publish::IfChanged));
+            published.lock().unwrap().len()
+        };
+        assert_eq!(poll(), 1);
+
+        let index = git.path().join(".git/index");
+        let healthy = std::fs::read(&index).unwrap();
+        std::fs::write(&index, b"garbage").unwrap();
+        assert_eq!(poll(), 2, "a repo that started failing went unreported");
+        assert_eq!(poll(), 2, "the same failure was reported again");
+
+        std::fs::write(&index, healthy).unwrap();
+        assert_eq!(poll(), 3, "a recovery went unreported");
+        assert_eq!(poll(), 3);
     }
 
     /// The batch half of the same promise: the rows hear from a poll only when

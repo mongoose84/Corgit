@@ -1135,7 +1135,8 @@ does.
   because an edit to an already-modified file moves no count and still makes the open diff
   stale. This is not an optimisation: a `status:repo` reloads the graph from its first page
   (§5.3), so an unconditional one would throw the user out of history they had scrolled to,
-  every five seconds.
+  every five seconds. A failure counts as an answer: a repo git keeps refusing to read is
+  reported once, and again when it recovers or fails differently.
 - **It backs off from a slow root.** The gap is ten times what the last sweep cost, never
   under 5 s nor over the sweep interval, so polling never holds the 8-process cap (§7) for
   much more than a tenth of the time.
@@ -1528,7 +1529,8 @@ merge commit.
 An **untracked** file never shells out: `git diff` reports nothing for one and
 `--no-index` exits 1 by design, which is indistinguishable from a real failure. Read the
 file and call every line an addition — that *is* the diff against nothing — subject to a
-size cap first, and a NUL in the first 8000 bytes (git's own heuristic) means binary.
+size cap first and to being a regular file (a symlink to a device reports no size and never
+ends), and a NUL in the first 8000 bytes (git's own heuristic) means binary.
 
 Parsing stops at **20 000 body lines** and reports the diff as truncated. Past that it is
 no longer something a human reads, and rendering it means an IPC payload and a DOM row
@@ -2025,6 +2027,8 @@ Two changes, which are one feature seen from both ends:
 
 1. **Every non-`ok` git invocation is logged** at `warn` — repo, args, stderr — at the single
    chokepoint that sees them all. This is what makes the existing menu item worth clicking.
+   A *read* that fails exactly as it did last time is logged once, not once per sweep: the
+   Linux poll (§6) would otherwise fill the whole log with one broken repo in minutes.
 2. **Recent Problems**, a window onto an in-memory ring of the last ~50 such records, so the
    app can show what the log holds without parsing the file back.
 
