@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "A fast dashboard over many local git repositories"
 authors = ["Jeppe Kronborg"]
 edition = "2021"
-rust-version = "1.77.2"
+# What the dependencies ask for, not what this code does: the highest
+# `rust-version` in Cargo.lock. A lower number here is a promise the build
+# breaks, so it moves when `cargo update` moves it.
+rust-version = "1.94"
 
 [lib]
 # The desktop binary in main.rs is a thin shim over this.
@@ -41,7 +44,7 @@ notify-debouncer-mini = "0.4"
 tauri-plugin-log = "2.9.0"
 log = "0.4.33"
 
-# *Reveal in File Manager* is a D-Bus call on Linux (`desktop.rs`). Already in the
+# *Reveal in File Manager* is a D-Bus call on Linux (`desktop/linux.rs`). Already in the
 # tree — tauri-plugin-single-instance is built on it — so this names a crate
 # rather than adding one.
 [target.'cfg(not(windows))'.dependencies]

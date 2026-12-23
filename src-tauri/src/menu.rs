@@ -160,7 +160,7 @@ fn open_log_folder(app: &AppHandle) {
         return;
     }
 
-    if let Err(err) = crate::open_folder(&dir) {
+    if let Err(err) = crate::desktop::open_folder(&dir) {
         log::warn!("could not open the log folder ({err})");
     }
 }

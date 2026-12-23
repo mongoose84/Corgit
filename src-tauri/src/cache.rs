@@ -145,7 +145,7 @@ pub fn prune(cache_dir: &Path, keep: &[PathBuf]) {
 
     for entry in entries.flatten() {
         let file = entry.path();
-        if file.extension().map_or(true, |ext| ext != "json") {
+        if file.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
         let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else { continue };

@@ -110,19 +110,84 @@ struct ReadState {
     pending: bool,
 }
 
-/// The live watches. Only one of the two fields is ever used on a given
-/// platform — see `WATCH_WORKING_TREE`.
-#[derive(Default)]
-struct Watching {
+/// The live watches, in whichever of the two shapes this platform gets — see
+/// `WATCH_WORKING_TREE`, which picks one here and is not asked again.
+enum Watching {
     /// One recursive watcher per repo, working tree included.
-    own: HashMap<String, Debouncer<RecommendedWatcher>>,
-    /// One watcher for every repo's `.git`.
-    shared: Option<SharedWatch>,
+    PerRepo(HashMap<String, Debouncer<RecommendedWatcher>>),
+    /// One watcher for every repo's `.git`. `None` with nothing to watch, or
+    /// when the platform would not give us one.
+    Shared(Option<SharedWatch>),
+}
+
+impl Default for Watching {
+    fn default() -> Self {
+        if WATCH_WORKING_TREE {
+            Self::PerRepo(HashMap::new())
+        } else {
+            Self::Shared(None)
+        }
+    }
 }
 
 impl Watching {
     fn covers(&self, repo_id: &str) -> bool {
-        self.own.contains_key(repo_id) || self.shared.as_ref().is_some_and(|shared| shared.covers(repo_id))
+        match self {
+            Self::PerRepo(watchers) => watchers.contains_key(repo_id),
+            Self::Shared(shared) => shared.as_ref().is_some_and(|shared| shared.covers(repo_id)),
+        }
+    }
+
+    /// See `RepoWatchers::sync`, whose contract this is.
+    fn sync<R: Runtime>(&mut self, app: &AppHandle<R>, repos: &[(String, PathBuf)]) -> Vec<String> {
+        match self {
+            Self::PerRepo(watchers) => sync_per_repo(watchers, app, repos),
+            Self::Shared(shared) => sync_shared(shared, app, repos),
+        }
+    }
+}
+
+fn sync_per_repo<R: Runtime>(
+    watchers: &mut HashMap<String, Debouncer<RecommendedWatcher>>,
+    app: &AppHandle<R>,
+    repos: &[(String, PathBuf)],
+) -> Vec<String> {
+    watchers.retain(|id, _| repos.iter().any(|(repo_id, _)| repo_id == id));
+
+    let mut unwatchable = Vec::new();
+    for (id, path) in repos {
+        if watchers.contains_key(id) {
+            continue;
+        }
+        match start(app.clone(), id.clone(), path.clone()) {
+            Some(debouncer) => {
+                watchers.insert(id.clone(), debouncer);
+            }
+            None => unwatchable.push(id.clone()),
+        }
+    }
+
+    unwatchable
+}
+
+fn sync_shared<R: Runtime>(
+    shared: &mut Option<SharedWatch>,
+    app: &AppHandle<R>,
+    repos: &[(String, PathBuf)],
+) -> Vec<String> {
+    if repos.is_empty() {
+        *shared = None;
+        return Vec::new();
+    }
+    if shared.is_none() {
+        *shared = SharedWatch::new(app.clone());
+    }
+    match shared {
+        Some(shared) => shared.sync(repos),
+        // No watcher to be had at all — the instance limit, most likely.
+        // Everything is on the poll, which reads every repo anyway, so this
+        // costs promptness and not correctness.
+        None => repos.iter().map(|(id, _)| id.clone()).collect(),
     }
 }
 
@@ -157,40 +222,7 @@ impl RepoWatchers {
         // that knows which repos there are now.
         self.retain_reads(|id| repos.iter().any(|(repo_id, _)| repo_id == id));
 
-        if !WATCH_WORKING_TREE {
-            if repos.is_empty() {
-                watching.shared = None;
-                return Vec::new();
-            }
-            if watching.shared.is_none() {
-                watching.shared = SharedWatch::new(app.clone());
-            }
-            return match watching.shared.as_mut() {
-                Some(shared) => shared.sync(repos),
-                // No watcher to be had at all — the instance limit, most
-                // likely. Everything is on the poll, which reads every repo
-                // anyway, so this costs promptness and not correctness.
-                None => repos.iter().map(|(id, _)| id.clone()).collect(),
-            };
-        }
-
-        let watchers = &mut watching.own;
-        watchers.retain(|id, _| repos.iter().any(|(repo_id, _)| repo_id == id));
-
-        let mut unwatchable = Vec::new();
-        for (id, path) in repos {
-            if watchers.contains_key(id) {
-                continue;
-            }
-            match start(app.clone(), id.clone(), path.clone()) {
-                Some(debouncer) => {
-                    watchers.insert(id.clone(), debouncer);
-                }
-                None => unwatchable.push(id.clone()),
-            }
-        }
-
-        unwatchable
+        watching.sync(app, repos)
     }
 
     /// Its own method so the rule can be tested without watching anything —
@@ -350,8 +382,9 @@ impl SharedWatch {
             let events = match result {
                 Ok(events) => events,
                 // Unlike a per-repo watcher's, this error does not say whose
-                // events were lost. Reading every repo is the honest answer,
-                // and it is what the poll is about to do within seconds.
+                // events were lost, so the only honest answer is to read every
+                // repo. Nothing is done about it here because that is exactly
+                // what the poll does, within seconds.
                 Err(err) => {
                     log::warn!("the .git watcher reported an error ({err})");
                     return;

@@ -279,6 +279,8 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>,
     }
 
     let state = app.state::<AppState>();
+    // Not the whole cost while repos are still reading: `finish_stragglers`
+    // puts the real figure in once the last of them is done.
     state.last_sweep_ms.store(elapsed_ms, Ordering::Relaxed);
 
     let (moved, outcome) = {
@@ -325,7 +327,7 @@ async fn sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>,
             } else {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    finish_stragglers(app, generation, stragglers, publish).await;
+                    finish_stragglers(app, generation, stragglers, publish, started).await;
                 });
             }
 
@@ -592,6 +594,7 @@ async fn finish_stragglers<R: Runtime>(
     generation: u64,
     stragglers: Vec<StatusTask>,
     publish: Publish,
+    started: Instant,
 ) {
     let state = app.state::<AppState>();
     let mut published = 0usize;
@@ -652,6 +655,11 @@ async fn finish_stragglers<R: Runtime>(
             log::warn!("could not publish a late repo status ({err})");
         }
     }
+
+    // What the sweep cost in full, which is what paces the next poll (§6). The
+    // batch's own figure stops at `SWEEP_PATIENCE`, and pacing by that would
+    // poll hardest exactly the root that is slowest to answer.
+    state.last_sweep_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
     // Once, not per repo: the file is rewritten wholesale (§9.5), and these
     // arrived seconds apart at most.
@@ -806,6 +814,29 @@ mod tests {
         assert_eq!(poll_interval(Duration::from_secs(2), minute), Duration::from_secs(20));
         assert_eq!(poll_interval(Duration::from_secs(30), minute), minute);
         assert_eq!(poll_interval(Duration::from_secs(30), Duration::from_secs(1)), POLL_FLOOR);
+    }
+
+    /// The batch gives up waiting at `SWEEP_PATIENCE`; the poll's pace must not.
+    #[test]
+    fn a_straggler_counts_towards_what_the_sweep_cost() {
+        let h = crate::mockapp::Harness::new("straggler-cost");
+        h.open(vec![repo("slow")]);
+        assert!(h.state().sweep_gate.begin(false));
+        h.state().last_sweep_ms.store(SWEEP_PATIENCE.as_millis() as u64, Ordering::Relaxed);
+
+        let slow: StatusTask =
+            tauri::async_runtime::spawn(async { ("slow".to_string(), Some(Ok(RepoStatus::default()))) });
+        let started = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        tauri::async_runtime::block_on(finish_stragglers(
+            h.handle().clone(),
+            1,
+            vec![slow],
+            Publish::IfChanged,
+            started,
+        ));
+
+        assert!(h.state().last_sweep_ms.load(Ordering::Relaxed) >= 20_000);
+        assert!(h.state().sweep_gate.begin(false), "the sweep did not let go");
     }
 
     use std::collections::HashSet;

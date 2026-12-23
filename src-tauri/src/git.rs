@@ -112,7 +112,7 @@ fn binaries() -> &'static Binaries {
 /// answer is wanted exactly once per process.
 fn on_path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    crate::searchpath::dirs(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
@@ -422,7 +422,7 @@ async fn run_in(
     //
     // The one exception is a read repeating itself — see `ReadFailures`.
     let failure = (!output.ok).then(|| non_zero_line(args, cwd, &output.stderr));
-    let news = failures.map_or(true, |seen| seen.is_news(cwd, args, failure.as_deref()));
+    let news = failures.is_none_or(|seen| seen.is_news(cwd, args, failure.as_deref()));
     if let (Some(line), true) = (failure, news) {
         log::warn!("{line}");
     }

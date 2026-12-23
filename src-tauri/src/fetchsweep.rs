@@ -108,7 +108,7 @@ async fn fetch_sweep(app: AppHandle, generation: u64, repos: Vec<Repo>) {
         .filter(|repo| {
             known_last_fetch_at
                 .get(&repo.id)
-                .map_or(true, |last| now - last >= interval_secs as i64)
+                .is_none_or(|last| now - last >= interval_secs as i64)
         })
         .collect();
 

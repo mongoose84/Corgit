@@ -1,0 +1,29 @@
+# Version updates. Security updates are the other half and are a repository
+# setting on GitHub, not something in this file.
+#
+# Monthly and grouped because the lockfiles are what drift, not any one crate:
+# a pull request per package would be ~40 of them, each compiling Tauri from
+# cold on two platforms. Major versions stay out of the group and arrive one at
+# a time, since each is a change to read rather than a lockfile to refresh.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

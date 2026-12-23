@@ -253,7 +253,8 @@ src-tauri/
     watch.rs                 one FS watcher per repo, tree included
     problems.rs              the Recent Problems ring (SPEC §13)
     menu.rs                  the native Windows menu bar
-    desktop.rs               terminal, file manager and VS Code on Linux
+    desktop/                 terminal, file manager and VS Code, one file per platform
+    searchpath.rs            which `PATH` entries a program may come from
 scripts/
   extract-mascot.py          contact sheet → poses, app assets, icon source
   make-demo-root.sh          throwaway repos to screenshot against
