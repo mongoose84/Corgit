@@ -335,6 +335,87 @@ fn closing_the_root_prunes_every_queue_and_throttle() {
     assert!(!state.watchers.throttles("r"), "a closed root's throttle entry survived");
 }
 
+/// A rescan of a slow drive must not hold the root while it waits: every row,
+/// every git operation and the window's own focus handling need that lock. The
+/// scan here stands in for the slow one and looks at the lock from inside it.
+#[test]
+fn a_rescan_leaves_the_root_unlocked_while_it_reads_the_disk() {
+    let h = Harness::new("rescan-unlocked");
+    h.open(vec![repo("old", &h.dir.join("old"))]);
+
+    let (_, view) = crate::rescan(h.handle(), |_| {
+        assert!(h.state().root.try_lock().is_ok(), "the root was locked during the scan");
+        vec![repo("new", &h.dir.join("new"))]
+    })
+    .unwrap();
+
+    assert_eq!(view.repos.iter().map(|repo| repo.id.as_str()).collect::<Vec<_>>(), ["new"]);
+}
+
+/// What unlocking it costs: another folder can be opened during the scan, and
+/// its repo list must not be replaced by the old folder's.
+#[test]
+fn a_rescan_overtaken_by_another_root_is_dropped() {
+    let h = Harness::new("rescan-overtaken");
+    h.open(vec![repo("old", &h.dir.join("old"))]);
+
+    let (generation, view) = crate::rescan(h.handle(), |_| {
+        h.open(vec![repo("other", &h.dir.join("other"))]);
+        h.state().root.lock().unwrap().as_mut().unwrap().generation = 2;
+        vec![repo("old", &h.dir.join("old"))]
+    })
+    .unwrap();
+
+    assert_eq!(generation, 2);
+    assert_eq!(view.repos[0].id, "other", "a scan of the previous folder replaced the open one");
+}
+
+/// The same rule at startup, where a remembered folder on a disconnected drive
+/// is a wait for a timeout.
+#[test]
+fn looking_for_the_last_root_leaves_the_settings_unlocked() {
+    let h = Harness::new("initial-unlocked");
+    let (gone, there) = (h.dir.join("gone"), h.dir.join("there"));
+    h.state().settings.lock().unwrap().recent_roots = vec![gone, there.clone()];
+
+    let found = crate::first_available_root(h.handle(), |root| {
+        assert!(h.state().settings.try_lock().is_ok(), "the settings were locked during the look");
+        root == there
+    });
+
+    assert_eq!(found, Some(there));
+}
+
+/// `set_focused` is called on the thread that paints, so it may wait for
+/// nothing. The root is held here the way a busy app would hold it, and on this
+/// same thread — a version that waited would hang rather than fail.
+///
+/// The blur is the other half: it comes while the focus is still waiting, and
+/// must win, or an unfocused window keeps its tickers (§6).
+#[test]
+fn a_focus_change_never_waits_and_the_latest_one_wins() {
+    let h = Harness::new("focus-order");
+    h.open(vec![]);
+
+    let state = h.state();
+    let busy = state.root.lock().unwrap();
+    let focus = crate::set_focused(h.handle(), true);
+    let blur = crate::set_focused(h.handle(), false);
+    drop(busy);
+    tauri::async_runtime::block_on(async {
+        focus.await.unwrap();
+        blur.await.unwrap();
+    });
+    assert!(state.ticker.lock().unwrap().is_none(), "the sweep ticker outlived the blur");
+    assert!(state.fetch_ticker.lock().unwrap().is_none(), "the fetch ticker outlived the blur");
+
+    // And a focus on its own does start them, or the above proves nothing.
+    tauri::async_runtime::block_on(crate::set_focused(h.handle(), true)).unwrap();
+    assert!(state.ticker.lock().unwrap().is_some());
+    assert!(state.fetch_ticker.lock().unwrap().is_some());
+    tauri::async_runtime::block_on(crate::set_focused(h.handle(), false)).unwrap();
+}
+
 /// Cache-prune wiring: `cache::prune` is tested in `cache.rs`, and this checks
 /// `remember_root` still calls it. Opening enough new roots pushes the first
 /// off the recent list, and its cache file must go with it — while the

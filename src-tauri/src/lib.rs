@@ -91,6 +91,16 @@ struct AppState {
     /// write needs: holding that one through an fsync would stop the app for
     /// as long as the disk takes. Always taken *before* `root`.
     root_settings_order: Mutex<()>,
+    /// One rescan at a time, so that an older look at the disk is never the
+    /// last one adopted. Separate from `root` for the reason above: this one
+    /// is held for as long as the drive takes.
+    rescan_order: Mutex<()>,
+    /// One watcher rebuild at a time — see `sync_watchers`.
+    watch_order: Mutex<()>,
+    /// Whether the window has focus, and the order its changes are acted on —
+    /// see `set_focused`.
+    focused: AtomicBool,
+    focus_order: Mutex<()>,
     /// Re-entrancy guard (§6): a sweep never starts while one is in flight.
     /// A partial tick is skipped; a full sweep is queued — see `SweepGate`.
     sweep_gate: sweep::SweepGate,
@@ -154,6 +164,10 @@ impl AppState {
             git,
             root: Mutex::new(None),
             root_settings_order: Mutex::new(()),
+            rescan_order: Mutex::new(()),
+            watch_order: Mutex::new(()),
+            focused: AtomicBool::new(false),
+            focus_order: Mutex::new(()),
             sweep_gate: sweep::SweepGate::default(),
             last_sweep_ms: AtomicU64::new(0),
             shown: Mutex::new(None),
@@ -304,7 +318,10 @@ struct RootView {
     last_selected: Option<String>,
 }
 
-#[tauri::command]
+/// `(async)` though it only reads memory: `save_settings` and `remember_root`
+/// hold this lock while they write the file, and the main thread must not be
+/// what waits for them.
+#[tauri::command(async)]
 fn get_settings(state: State<'_, AppState>) -> Settings {
     state
         .settings
@@ -360,13 +377,15 @@ async fn git_info(app: AppHandle) -> GitInfo {
 /// is the window not appearing.
 #[tauri::command(async)]
 fn initial_root(app: AppHandle) -> Option<PathBuf> {
-    let state = app.state::<AppState>();
-    let settings = state.settings.lock().expect("settings mutex poisoned");
-    settings
-        .recent_roots
-        .iter()
-        .find(|root| root.is_dir())
-        .cloned()
+    first_available_root(&app, Path::is_dir)
+}
+
+/// The list is copied out before anything is looked at. Holding the settings
+/// through a disconnected drive's timeout would stop everything else that
+/// reads them for as long.
+fn first_available_root<R: Runtime>(app: &AppHandle<R>, available: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let recent = app.state::<AppState>().settings.lock().expect("settings mutex poisoned").recent_roots.clone();
+    recent.into_iter().find(|root| available(root))
 }
 
 /// The native folder picker, driven from Rust so no dialog permission has to
@@ -518,36 +537,54 @@ fn current_root(state: State<'_, AppState>) -> Option<RootView> {
 /// F5 rather than only at launch.
 #[tauri::command(async)]
 fn refresh_root(app: AppHandle) -> Result<RootView, String> {
-    let state = app.state::<AppState>();
-
-    let (generation, view) = {
-        let mut current = state.root.lock().expect("root mutex poisoned");
-        let Some(root) = current.as_mut() else {
-            return Err("No folder is open".to_string());
-        };
-
-        // Otherwise a deleted repo keeps its last known status forever. See
-        // `adopt_repos` for why pins are the one thing this does not touch.
-        root.adopt_repos(discovery::scan(&root.path));
-
-        (
-            root.generation,
-            RootView {
-                path: root.path.clone(),
-                repos: root.repos.clone(),
-                statuses: root.statuses.clone(),
-                errors: root.errors.clone(),
-                last_fetch_at: root.last_fetch_at.clone(),
-                auth_needed: root.auth_needed.clone(),
-                pins: root.pins.clone(),
-                last_selected: root.selected.clone(),
-            },
-        )
-    };
-
+    let (generation, view) = rescan(&app, discovery::scan)?;
     sweep::start_sweep(&app, generation, view.repos.clone());
     sync_watchers(&app);
     Ok(view)
+}
+
+/// Look at the disk, then adopt what was found — in that order, with the root
+/// unlocked in between. Every status read and git operation needs that lock,
+/// so holding it through a scan of a slow drive stopped the whole app.
+///
+/// Unlocked means the root can be replaced meanwhile. The generation says so,
+/// and the scan is then dropped: it describes a folder nobody is looking at.
+/// The caller still gets the current view, which is the new root's.
+fn rescan<R: Runtime>(
+    app: &AppHandle<R>,
+    scan: impl FnOnce(&Path) -> Vec<Repo>,
+) -> Result<(u64, RootView), String> {
+    let state = app.state::<AppState>();
+    let _order = state.rescan_order.lock().expect("rescan mutex poisoned");
+
+    let (scanned, path) = {
+        let current = state.root.lock().expect("root mutex poisoned");
+        let root = current.as_ref().ok_or_else(|| "No folder is open".to_string())?;
+        (root.generation, root.path.clone())
+    };
+    let repos = scan(&path);
+
+    let mut current = state.root.lock().expect("root mutex poisoned");
+    let root = current.as_mut().ok_or_else(|| "No folder is open".to_string())?;
+    if root.generation == scanned {
+        // Otherwise a deleted repo keeps its last known status forever. See
+        // `adopt_repos` for why pins are the one thing this does not touch.
+        root.adopt_repos(repos);
+    }
+
+    Ok((
+        root.generation,
+        RootView {
+            path: root.path.clone(),
+            repos: root.repos.clone(),
+            statuses: root.statuses.clone(),
+            errors: root.errors.clone(),
+            last_fetch_at: root.last_fetch_at.clone(),
+            auth_needed: root.auth_needed.clone(),
+            pins: root.pins.clone(),
+            last_selected: root.selected.clone(),
+        },
+    ))
 }
 
 /// Resolve a repo id against the currently open root's repo list — every
@@ -1324,8 +1361,14 @@ fn now_unix() -> i64 {
 /// and selection no longer call it: they used to define the watched set, and
 /// now every repo is in it regardless (§6), so a pin toggle costs nothing here
 /// where it used to cost a watcher teardown and rebuild.
+///
+/// One at a time, reading the repo list only once it is its turn. Setting up
+/// watches takes as long as the drive does, and a call that read the list
+/// before another root was opened would otherwise finish last and leave the
+/// old folder watched instead of the new one.
 fn sync_watchers<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
+    let _order = state.watch_order.lock().expect("watch order mutex poisoned");
 
     let repos: Vec<(String, PathBuf)> = {
         let current = state.root.lock().expect("root mutex poisoned");
@@ -1364,6 +1407,31 @@ fn sync_watchers<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// The window gained or lost focus. Returns at once: this is called on the
+/// thread that paints, and `on_focus` opens a watch per repo, which on a slow
+/// or disconnected drive is a wait per repo.
+///
+/// Off that thread the two could overtake each other, and a blur overtaken by
+/// the focus before it would leave the tickers running in an unfocused window
+/// (§6). So each change is acted on in turn, and by what is true by then
+/// rather than by what the event said: the last to run always sees the latest.
+///
+/// The handle is for the tests, which have to know when it is done.
+fn set_focused<R: Runtime>(app: &AppHandle<R>, focused: bool) -> tauri::async_runtime::JoinHandle<()> {
+    app.state::<AppState>().focused.store(focused, Ordering::SeqCst);
+
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _order = state.focus_order.lock().expect("focus order mutex poisoned");
+        if state.focused.load(Ordering::SeqCst) {
+            on_focus(&app);
+        } else {
+            on_blur(&app);
+        }
+    })
+}
+
 /// Window gained focus (§6): sweep immediately rather than waiting for the
 /// next tick, and (re)start the tickers that were aborted on the last blur.
 /// Unlike the status sweep, fetch does not also run immediately — it is a
@@ -1371,7 +1439,7 @@ fn sync_watchers<R: Runtime>(app: &AppHandle<R>) {
 /// every alt-tab back into the window would contend with the status sweep
 /// for the shared 8-process cap (§7.3) right when the UI most wants that
 /// budget for itself.
-fn on_focus(app: &AppHandle) {
+fn on_focus<R: Runtime>(app: &AppHandle<R>) {
     // Watchers first, then the sweep: the sweep is what covers the gap the
     // dropped watchers left, and re-establishing them before it runs means
     // nothing that changes *during* the sweep falls between the two.
@@ -1384,7 +1452,7 @@ fn on_focus(app: &AppHandle) {
 /// Window lost focus (§6): stop ticking entirely. Not "skip the next tick" —
 /// an unfocused window has no sweep timer running at all, which is what
 /// makes background CPU zero rather than merely low.
-fn on_blur(app: &AppHandle) {
+fn on_blur<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
 
     // Dropped, not merely ignored — §6's promise is that an unfocused window
@@ -1405,7 +1473,7 @@ fn on_blur(app: &AppHandle) {
     }
 }
 
-fn start_ticker(app: &AppHandle) {
+fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
     let mut ticker = state.ticker.lock().expect("ticker mutex poisoned");
     if ticker.is_some() {
@@ -1442,7 +1510,7 @@ fn start_ticker(app: &AppHandle) {
 /// A separate ticker from the status sweep's (§6: "these are different
 /// mechanisms and must not be conflated"), on its own — much longer,
 /// jittered — interval, and focus-gated the same way.
-fn start_fetch_ticker(app: &AppHandle) {
+fn start_fetch_ticker<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
     let mut ticker = state.fetch_ticker.lock().expect("fetch ticker mutex poisoned");
     if ticker.is_some() {
@@ -1608,15 +1676,11 @@ pub fn run() {
                 let handle = app.handle().clone();
                 window.on_window_event(move |event| {
                     if let WindowEvent::Focused(focused) = event {
-                        if *focused {
-                            on_focus(&handle);
-                        } else {
-                            on_blur(&handle);
-                        }
+                        set_focused(&handle, *focused);
                     }
                 });
             }
-            on_focus(app.handle());
+            set_focused(app.handle(), true);
 
             // The handover point: after this the event loop runs and the
             // window can paint, so anything still slow from here on is the
