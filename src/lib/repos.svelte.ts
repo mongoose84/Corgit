@@ -896,16 +896,16 @@ export class RepoStore {
 
   /** A file row's right-click ▸ Reveal in File Manager (§5.2). Always the
    *  selected repo — the file lists only ever show that one — and
-   *  fire-and-forget like `openInTerminal`: nothing in Corgit's own state
-   *  changes because a shell window opened, and a failure here has no place in
-   *  the error banner, which is about operations the user asked git for. */
+   *  fire-and-forget like `openInTerminal`, whose failure it shares too: a
+   *  desktop with nothing to open a folder is an ordinary answer on Linux, and
+   *  the banner is the only place it can be given (§10, §13). */
   async revealInFileManager(path: string): Promise<void> {
     const id = this.selectedId;
     if (!id) return;
     try {
       await invoke('reveal_in_file_manager', { repoId: id, path });
     } catch (err) {
-      console.warn('corgit: could not reveal the file', err);
+      notices.raise(id, 'Reveal in File Manager', String(err));
     }
   }
 

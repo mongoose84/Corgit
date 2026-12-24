@@ -1,14 +1,7 @@
-//! Handing a folder or a file to the rest of a Linux desktop (SPEC.md §10):
-//! *Open in Terminal*, *Reveal in File Manager*, *Open in VS Code* and *Open
-//! Log Folder*.
+//! The Linux half of `desktop` (SPEC.md §10).
 //!
-//! Windows has one answer to each of these and it lives beside the command that
-//! asks (`lib.rs`). Linux has a different answer per desktop, so what is here is
-//! mostly *which* program — and the rule that finding none is an error the user
-//! sees, never a click that does nothing (§13).
-//!
-//! No shell anywhere, for the reason `program_on_path` in `lib.rs` gives: a
-//! path can arrive in a repo someone cloned, and a shell would parse it.
+//! Windows has one answer to each of these. Linux has a different one per
+//! desktop, so what is here is mostly *which* program.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +9,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+use crate::searchpath;
 
 /// How a terminal is told where to start.
 enum Dir {
@@ -96,10 +91,12 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
     launch(Command::new(program).args(args).current_dir(dir)).map_err(|err| format!("could not open a terminal: {err}"))
 }
 
-pub fn vscode() -> Result<PathBuf, String> {
-    EDITORS.iter().find_map(|name| on_path(name)).ok_or_else(|| {
-        "could not find VS Code — install it, and check that its `code` command is on PATH".to_string()
-    })
+pub fn start_vscode(args: &[OsString]) -> Result<(), String> {
+    let program = EDITORS
+        .iter()
+        .find_map(|name| on_path(name))
+        .ok_or("could not find VS Code — install it, and check that its `code` command is on PATH")?;
+    launch(Command::new(program).args(args)).map_err(|err| format!("could not launch VS Code: {err}"))
 }
 
 /// Select a file in the file manager, or failing that open its folder.
@@ -169,7 +166,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 /// the right name would be chosen here and then fail to spawn, hiding a working
 /// one further along.
 fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path).map(|dir| dir.join(name)).find(|candidate| {
+    searchpath::dirs(path).map(|dir| dir.join(name)).find(|candidate| {
         candidate.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     })
 }

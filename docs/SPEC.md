@@ -1137,7 +1137,7 @@ does.
   (§5.3), so an unconditional one would throw the user out of history they had scrolled to,
   every five seconds. A failure counts as an answer: a repo git keeps refusing to read is
   reported once, and again when it recovers or fails differently.
-- **It backs off from a slow root.** The gap is ten times what the last sweep cost, never
+- **It backs off from a slow root.** The gap is ten times what the last sweep cost, slowest repo included, never
   under 5 s nor over the sweep interval, so polling never holds the 8-process cap (§7) for
   much more than a tenth of the time.
 
@@ -1641,7 +1641,7 @@ The code stays **portable by construction** — no Win32 APIs, no hardcoded path
 no shelling to `cmd`, all paths via `PathBuf`. The one deliberate divergence is how repos are
 refreshed (§6).
 
-**Handing off to the desktop** is per-platform code (`desktop.rs` for Linux), because Linux
+**Handing off to the desktop** is per-platform code (`desktop/`, one file each), because Linux
 has no single answer:
 
 - *Open in Terminal* asks `xdg-terminal-exec` first, which is the user's own choice, then
@@ -1650,6 +1650,9 @@ has no single answer:
   the folder where no file manager answers.
 - *Open in VS Code* accepts the packaged, Flatpak and VSCodium commands.
 - None found is an error in the banner (§13), never a click that does nothing.
+
+Programs, `git` included, are taken only from absolute `PATH` entries. A relative one means
+"wherever the process is", which for most of what Corgit starts is inside a repo.
 
 Paths are case-sensitive off Windows, so a root's cache and pins key is lower-cased on
 Windows only (§9.5).
