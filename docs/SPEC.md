@@ -2031,6 +2031,10 @@ collapsible "Details":
 Checkout-blocked keeps git's own stderr rather than a translation, and so has no id and no
 suppression — the paths git names are the useful part of that message.
 
+**Retry runs in the repo that failed**, with the arguments it failed with, whatever is selected
+when it is pressed. The banner outlives a change of selection, and *Discard* or *Delete* was
+confirmed for one repo only.
+
 ### The log, and Recent Problems
 
 `corgit.log` and *Help ▸ Open Log Folder* (§4.1) already exist, and recorded the wrong half of

@@ -41,7 +41,9 @@ export default defineConfig({
     // be *silently wrong* lives in these files, and none of it needs a browser
     // to run. A test may still import a `.svelte.ts` store, as
     // `diffReconcile.test.ts` does, as long as what it calls is one of those
-    // pure exports — the store instance beside it is never touched.
+    // pure exports — the store instance beside it is never touched. The one
+    // exception is `repos.svelte.test.ts`, which mocks `invoke` to pin which
+    // repo a *Retry* is sent to: wrong there is silent, and can destroy work.
     include: ['src/**/*.test.ts'],
   },
 });

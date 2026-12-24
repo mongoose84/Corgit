@@ -985,13 +985,18 @@ export class RepoStore {
    *  be, and it made every stage, unstage, discard and commit read the same
    *  repo's status twice: once in `write_and_refresh`, once again for the
    *  paths. Returns whether it succeeded, so e.g. the commit box only clears
-   *  on success. */
+   *  on success.
+   *
+   *  `id` is a parameter only for *Retry*. The banner outlives a change of
+   *  selection, so a retry that looked the selected repo up again would run
+   *  this operation in whichever repo is on screen by then — and Discard and
+   *  Delete were confirmed for the first one only. */
   private async write(
     command: string,
     args: Record<string, unknown>,
     operation: string,
+    id: string | undefined = this.selectedId,
   ): Promise<boolean> {
-    const id = this.selectedId;
     if (!id) return false;
 
     this.#lastWriteError = null;
@@ -1004,7 +1009,7 @@ export class RepoStore {
       // this. The compose pane used to render its own copy inline, which is
       // how the same push rejection came to look like two different failures
       // depending on whether it was started from the row or the button.
-      notices.raise(id, operation, String(err), () => void this.write(command, args, operation));
+      notices.raise(id, operation, String(err), () => void this.write(command, args, operation, id));
       return false;
     }
   }
