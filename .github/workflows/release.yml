@@ -25,7 +25,7 @@ jobs:
     name: Verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The whole history: "is this commit on main" needs it.
           fetch-depth: 0
@@ -71,7 +71,7 @@ jobs:
             package: src-tauri/target/release/bundle/rpm/*.rpm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: System libraries
         if: runner.os == 'Linux'
