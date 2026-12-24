@@ -282,7 +282,7 @@ where
                 match result {
                     Ok(()) => {
                         if is_fetch {
-                            record_fetch_attempt(&app, &repo.id).await;
+                            record_fetch_attempt(&app, &repo.id);
                         }
                         BulkResult::Ok
                     }
