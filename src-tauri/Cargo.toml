@@ -47,7 +47,7 @@ log = "0.4.33"
 # tree — tauri-plugin-single-instance is built on it — so this names a crate
 # rather than adding one.
 [target.'cfg(not(windows))'.dependencies]
-zbus = "5.9"
+zbus = "6.8"
 
 [dev-dependencies]
 # `tauri::test::mock_app` — tests that need a real `AppHandle` (`mockapp.rs`).
