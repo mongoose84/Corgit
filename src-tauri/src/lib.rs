@@ -85,6 +85,12 @@ struct AppState {
     /// runs the probe, everyone else awaits that same run.
     git: Arc<tokio::sync::OnceCell<GitInfo>>,
     root: Mutex<Option<RootState>>,
+    /// Held from changing the pins or the selection until `roots/<hash>.json`
+    /// is written, so the saves land in the order the changes were made — see
+    /// `update_root_settings`. Not `root` itself, which every status read and
+    /// write needs: holding that one through an fsync would stop the app for
+    /// as long as the disk takes. Always taken *before* `root`.
+    root_settings_order: Mutex<()>,
     /// Re-entrancy guard (§6): a sweep never starts while one is in flight.
     /// A partial tick is skipped; a full sweep is queued — see `SweepGate`.
     sweep_gate: sweep::SweepGate,
@@ -147,6 +153,7 @@ impl AppState {
             settings: Mutex::new(settings),
             git,
             root: Mutex::new(None),
+            root_settings_order: Mutex::new(()),
             sweep_gate: sweep::SweepGate::default(),
             last_sweep_ms: AtomicU64::new(0),
             shown: Mutex::new(None),
@@ -417,6 +424,11 @@ fn open_root(path: PathBuf, app: AppHandle) -> Result<RootView, String> {
     // scan. Same reasoning as `RootState::adopt_repos`: a repo missing right
     // now may be a disconnected drive rather than a deletion, and this value
     // is what the next `set_selected_repo` writes back to disk.
+    //
+    // The order lock is held until the root is in place: reopening the folder
+    // that is already open must not read this file while a pin is still on its
+    // way into it, and then put the old pins back in memory.
+    let settings_order = state.root_settings_order.lock().expect("root settings mutex poisoned");
     let root_settings = roots::load(&state.config_dir, &root);
     let last_selected = root_settings
         .last_selected
@@ -444,6 +456,7 @@ fn open_root(path: PathBuf, app: AppHandle) -> Result<RootView, String> {
         });
         generation
     };
+    drop(settings_order);
 
     remember_root(&app, &root);
     sweep::start_sweep(&app, generation, repos.clone());
@@ -824,22 +837,16 @@ async fn reveal_in_file_manager(repo_id: String, path: String, app: AppHandle) -
 /// `remember_root`: a pin toggle is a deliberate, infrequent user action, not
 /// something worth debouncing.
 #[tauri::command(async)]
-fn toggle_pin(repo_id: String, app: AppHandle) -> Result<HashSet<String>, String> {
-    let state = app.state::<AppState>();
-    let (root_path, pins, selected) = {
-        let mut current = state.root.lock().expect("root mutex poisoned");
-        let root = current.as_mut().ok_or_else(|| "No folder is open".to_string())?;
+fn toggle_pin<R: Runtime>(repo_id: String, app: AppHandle<R>) -> Result<HashSet<String>, String> {
+    update_root_settings(&app, |root| {
         if !root.repos.iter().any(|repo| repo.id == repo_id) {
             return Err("That repository is no longer open".to_string());
         }
         if !root.pins.remove(&repo_id) {
             root.pins.insert(repo_id);
         }
-        (root.path.clone(), root.pins.clone(), root.selected.clone())
-    };
-
-    persist_root_settings(&app, &root_path, pins.clone(), selected);
-    Ok(pins)
+        Ok(root.pins.clone())
+    })
 }
 
 /// Unpin everything in one go (§5.1). A loop of `toggle_pin` from the
@@ -847,17 +854,11 @@ fn toggle_pin(repo_id: String, app: AppHandle) -> Result<HashSet<String>, String
 /// once per pin — this is one write, and it cannot leave a half-cleared set
 /// behind if a call in the middle fails.
 #[tauri::command(async)]
-fn clear_pins(app: AppHandle) -> Result<HashSet<String>, String> {
-    let state = app.state::<AppState>();
-    let (root_path, selected) = {
-        let mut current = state.root.lock().expect("root mutex poisoned");
-        let root = current.as_mut().ok_or_else(|| "No folder is open".to_string())?;
+fn clear_pins<R: Runtime>(app: AppHandle<R>) -> Result<HashSet<String>, String> {
+    update_root_settings(&app, |root| {
         root.pins.clear();
-        (root.path.clone(), root.selected.clone())
-    };
-
-    persist_root_settings(&app, &root_path, HashSet::new(), selected);
-    Ok(HashSet::new())
+        Ok(HashSet::new())
+    })
 }
 
 /// *Help ▸ Recent Problems…* (§13, §4.1). Reads the process-wide ring, so
@@ -885,16 +886,11 @@ fn clear_problems(app: AppHandle) {
 /// `last_selected`, and the input to the hot set in §6/build step 9's
 /// watchers). `None` when nothing is selected.
 #[tauri::command(async)]
-fn set_selected_repo(repo_id: Option<String>, app: AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let (root_path, pins, selected) = {
-        let mut current = state.root.lock().expect("root mutex poisoned");
-        let root = current.as_mut().ok_or_else(|| "No folder is open".to_string())?;
+fn set_selected_repo<R: Runtime>(repo_id: Option<String>, app: AppHandle<R>) -> Result<(), String> {
+    update_root_settings(&app, |root| {
         root.selected = repo_id;
-        (root.path.clone(), root.pins.clone(), root.selected.clone())
-    };
-
-    persist_root_settings(&app, &root_path, pins, selected.clone());
+        Ok(())
+    })?;
     // Selection used to resync the watchers from here, because it was half of
     // the hot set that defined them (§6). Every repo is watched now, so there
     // is nothing to resync — and `emit_repo_status` reads this field to decide
@@ -909,19 +905,40 @@ fn set_selected_repo(repo_id: Option<String>, app: AppHandle) -> Result<(), Stri
     Ok(())
 }
 
-/// The one place that writes `roots/<hash>.json` (§9.5): every caller hands
-/// over the whole current snapshot, same reasoning as `persist_cache` below —
-/// the file is overwritten wholesale, so a partial write would silently erase
-/// the other half on disk.
-fn persist_root_settings(app: &AppHandle, root_path: &Path, pins: HashSet<String>, last_selected: Option<String>) {
+/// The one place that writes `roots/<hash>.json` (§9.5): applies `change` to
+/// the open root, then saves its whole settings — the file is overwritten
+/// wholesale, so a partial write would silently erase the other half on disk.
+///
+/// Change and save are one step under `root_settings_order`. The commands above
+/// each run on a thread of their own, and saving a snapshot after letting go of
+/// every lock let an older one land last: pin a repo, click another, and the
+/// pin was on screen but not on disk.
+fn update_root_settings<R: Runtime, T>(
+    app: &AppHandle<R>,
+    change: impl FnOnce(&mut RootState) -> Result<T, String>,
+) -> Result<T, String> {
     let state = app.state::<AppState>();
-    let settings = roots::RootSettings { pins, last_selected, ..Default::default() };
-    if let Err(err) = roots::save(&state.config_dir, root_path, &settings) {
+    let _order = state.root_settings_order.lock().expect("root settings mutex poisoned");
+
+    let (root_path, settings, changed) = {
+        let mut current = state.root.lock().expect("root mutex poisoned");
+        let root = current.as_mut().ok_or_else(|| "No folder is open".to_string())?;
+        let changed = change(root)?;
+        let settings = roots::RootSettings {
+            pins: root.pins.clone(),
+            last_selected: root.selected.clone(),
+            ..Default::default()
+        };
+        (root.path.clone(), settings, changed)
+    };
+
+    if let Err(err) = roots::save(&state.config_dir, &root_path, &settings) {
         // `error`, not `warn`: unlike the status cache this file is the only
         // copy of the user's pins (§9.5 rule 5), so a failed write here is
         // silent data loss rather than a cache miss.
         log::error!("could not save root settings ({err})");
     }
+    Ok(changed)
 }
 
 /// A manual, user-triggered fetch — allowed to prompt interactively, unlike

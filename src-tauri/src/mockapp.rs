@@ -250,6 +250,44 @@ fn a_manual_fetch_tells_the_frontend_the_auth_badge_is_gone() {
     assert!(published[0]["lastFetchAt"]["r"].is_i64(), "the fetch time was not published");
 }
 
+/// Pins have no copy but `roots/<hash>.json` (§9.5 rule 5), and every change
+/// writes the whole file from a thread of its own. Saved out of order, an older
+/// snapshot lands last and a pin the user can see is missing at next launch.
+///
+/// Pins and selection together because that is the ordinary case: pin a repo,
+/// then click another. Many rounds because the wrong order is a matter of luck
+/// — without the ordering, six runs out of six failed before round 25.
+#[test]
+fn overlapping_pin_and_selection_changes_leave_the_newest_on_disk() {
+    let h = Harness::new("pin-order");
+    let ids: Vec<String> = (0..6).map(|n| format!("repo-{n}")).collect();
+    h.open(ids.iter().map(|id| repo(id, &h.dir.join(id))).collect());
+
+    for round in 0..40 {
+        let start = std::sync::Barrier::new(ids.len() * 2);
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let (start, app) = (&start, h.handle());
+                scope.spawn(move || {
+                    start.wait();
+                    crate::toggle_pin(id.clone(), app.clone()).unwrap();
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    crate::set_selected_repo(Some(id.clone()), app.clone()).unwrap();
+                });
+            }
+        });
+
+        let state = h.state();
+        let current = state.root.lock().unwrap();
+        let root = current.as_ref().unwrap();
+        let saved = crate::roots::load(&state.config_dir, &root.path);
+        assert_eq!(saved.pins, root.pins, "round {round}: the pins on disk are not the pins on screen");
+        assert_eq!(saved.last_selected, root.selected, "round {round}: an older selection was saved last");
+    }
+}
+
 /// Root-swap wiring: `WriteQueues::retain_known` and `RepoWatchers::retain_reads`
 /// are tested in their own files, and this checks `sync_watchers` still calls
 /// both. A root swap that drops a repo must drop its queue and its throttle
