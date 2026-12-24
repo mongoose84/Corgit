@@ -36,8 +36,7 @@ tokio = { version = "1.49.0", features = ["process", "sync", "rt", "macros", "ti
 dunce = "1.0.5"
 # FS watchers on hot repos (§6) — the mini debouncer does the "~200 ms
 # debounce" the spec asks for without hand-rolled event coalescing.
-notify = "6"
-notify-debouncer-mini = "0.4"
+notify-debouncer-mini = "0.8"
 # Release builds are `windows_subsystem = "windows"` (main.rs) — no console, so
 # anything printed to stderr goes nowhere. A rotating file in the log dir is
 # the only way a failure that happens on a user's machine leaves a trace.
