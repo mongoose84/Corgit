@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
+use notify_debouncer_mini::{new_debouncer, DebounceEventResult, DebouncedEventBatch, Debouncer};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::sweep::emit_repo_status;
@@ -316,8 +316,11 @@ fn start<R: Runtime>(app: AppHandle<R>, repo_id: String, repo_path: PathBuf) -> 
         // it. Falling through to the refresh below is the whole handling: we
         // no longer know what changed, so we ask git.
         let interesting = match &result {
-            Ok(events) => events.iter().any(|event| !is_noise(&callback_root, &event.path)),
-            Err(_) => true,
+            Ok(DebouncedEventBatch::Events(events)) => {
+                events.iter().any(|event| !is_noise(&callback_root, &event.path))
+            }
+            // `Rescan`, or a kind of batch added later: no paths to judge by.
+            Ok(_) | Err(_) => true,
         };
         if !interesting {
             return;
@@ -380,7 +383,12 @@ impl SharedWatch {
 
         let debouncer = new_debouncer(DEBOUNCE, move |result: DebounceEventResult| {
             let events = match result {
-                Ok(events) => events,
+                Ok(DebouncedEventBatch::Events(events)) => events,
+                // Events were lost, and as below nobody can say whose.
+                Ok(_) => {
+                    log::warn!("the .git watcher missed events; leaving them to the poll");
+                    return;
+                }
                 // Unlike a per-repo watcher's, this error does not say whose
                 // events were lost, so the only honest answer is to read every
                 // repo. Nothing is done about it here because that is exactly
