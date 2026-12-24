@@ -1173,6 +1173,11 @@ than the one above, and the one above is worth keeping. Re-establishing all of t
 rows from the sweep itself, the selected repo's files and open diff from the republish
 above.
 
+**None of it runs on the main thread.** 17 ms is a local disk; on a slow or disconnected drive
+each watch is a wait, and on the thread that paints that is a frozen window. Focus and blur are
+handed to a background thread and acted on in order, the latest winning. For the same reason no
+lock the window needs is held while the disk is read.
+
 Fetch additionally: skips repos with no remote, skips repos fetched within the last
 interval, and records `last_fetch_at` per repo.
 

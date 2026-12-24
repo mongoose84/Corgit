@@ -30,7 +30,7 @@ use crate::{now_unix, persist_cache, remote, AppState};
 
 /// Fetch the currently open root, if any — the fetch-sweep counterpart to
 /// `trigger_sweep`.
-pub(crate) fn trigger_fetch_sweep(app: &AppHandle) {
+pub(crate) fn trigger_fetch_sweep<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
     let current = state.root.lock().expect("root mutex poisoned");
     let Some(root) = current.as_ref() else { return };
@@ -61,7 +61,7 @@ pub(crate) struct FetchSweepEvent {
     elapsed_ms: u64,
 }
 
-fn start_fetch_sweep(app: &AppHandle, generation: u64, repos: Vec<Repo>) {
+fn start_fetch_sweep<R: Runtime>(app: &AppHandle<R>, generation: u64, repos: Vec<Repo>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move { fetch_sweep(app, generation, repos).await });
 }
@@ -71,7 +71,7 @@ fn start_fetch_sweep(app: &AppHandle, generation: u64, repos: Vec<Repo>) {
 /// root (§6's "must not vanish" guarantee is about currently-displayed rows,
 /// which fetch does not drive) — the next periodic tick picks the new root
 /// up on schedule, which is soon enough for a background convenience.
-async fn fetch_sweep(app: AppHandle, generation: u64, repos: Vec<Repo>) {
+async fn fetch_sweep<R: Runtime>(app: AppHandle<R>, generation: u64, repos: Vec<Repo>) {
     let (write_queues, interval_secs) = {
         let state = app.state::<AppState>();
         if state.fetch_sweeping.swap(true, Ordering::SeqCst) {
