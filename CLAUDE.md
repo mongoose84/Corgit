@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Corgit — a Tauri 2 desktop app (Svelte 5 + Rust) that is a dashboard over *many* local git
 repositories, not a general git client. Four verbs: fetch, pull, commit, push, plus staging
-and branch switching. Windows for v1; Linux support is in progress (§10).
+and branch switching. Ships for Windows and Fedora (§10).
 
 ## Commands
 

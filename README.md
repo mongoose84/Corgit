@@ -14,6 +14,30 @@ losing track"* — that is the dog's entire job.
 
 ![Corgit's three panes: repositories, working tree, commit graph](docs/screenshots/corgit.png)
 
+## Install
+
+Download the package for your system from the
+**[releases page](https://github.com/mongoose84/Corgit/releases)**. Both are for 64-bit
+x86 machines.
+
+**Windows** — run `Corgit_<version>_x64-setup.exe`. It is not code-signed yet, so Windows
+warns that the app is unrecognised: choose *More info*, then *Run anyway*.
+
+**Fedora** — install the `.rpm` from the folder you downloaded it to:
+
+```sh
+sudo dnf install ./Corgit-*.x86_64.rpm
+```
+
+Use `dnf` rather than `rpm -i`, which refuses the package because it is not signed.
+
+Corgit uses the `git` already on your machine, 2.37 or newer. On Windows install
+[Git for Windows](https://git-scm.com/download/win) first if you do not have it; on Fedora
+`dnf` brings it along. Then start Corgit and open the folder your repositories live in.
+
+There is no auto-update yet, so a new version is installed the same way, over the old one.
+To build it yourself instead, see [Prerequisites](#prerequisites).
+
 ## What you get
 
 - **Every repo on one screen.** Each row carries its branch, a count of changed files and
@@ -45,13 +69,13 @@ losing track"* — that is the dog's entire job.
 - **Your git, not a reimplementation.** Corgit shells out to the git you already have, so
   your credential helpers, hooks and LFS keep working exactly as they do in the terminal.
 
-Windows for v1; Linux support is in progress (SPEC §10). The full design lives in **[docs/SPEC.md](docs/SPEC.md)**.
+Runs on Windows and Fedora Linux (SPEC §10). The full design lives in **[docs/SPEC.md](docs/SPEC.md)**.
 
-**Status: build step 9 of 10, plus what came after it.** Everything through branch switching
+**Status: 0.1.0 is the first release.** Everything through branch switching
 and conflict detection works; the polish pass has landed (pins, filter, per-repo watchers,
 context menus, error translation, the combined title bar and menu, Recent Problems), and so
 have the read-only diff viewer (§5.4) and the four multi-repo bulk runs (§5.1). What remains
-is step 10, shipping with auto-update, and multi-window.
+is auto-update and multi-window.
 
 ## Fast is the feature
 
@@ -76,19 +100,6 @@ reconciliation pass. In steady state Corgit runs no sweeps at all.
 
 The measurements behind that, including the two that rule out the obvious fixes, are in
 [Under the hood](#under-the-hood).
-
----
-
-## Installing
-
-Installers are on the [releases page](https://github.com/mongoose84/Corgit/releases) once a
-version is published. Corgit uses the `git` already on your machine, 2.37 or newer.
-
-- **Windows** — run `Corgit_<version>_x64-setup.exe`. It is not code-signed, so SmartScreen
-  warns about it: choose *More info*, then *Run anyway*.
-- **Fedora** — `sudo dnf install ./Corgit-<version>-1.x86_64.rpm`.
-
-There is no auto-update yet, so a new version means downloading it again.
 
 ---
 
