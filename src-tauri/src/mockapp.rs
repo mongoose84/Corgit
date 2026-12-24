@@ -219,6 +219,37 @@ fn a_failed_commit_reports_that_nothing_landed() {
     assert_eq!(git.git_stdout(&["log", "-1", "--format=%s"]), "initial");
 }
 
+/// §13's ⚿ badge: a manual fetch is the only thing that clears it, and the
+/// frontend redraws it from `fetch:sweep` alone. Clearing the flag in Rust
+/// without saying so left the badge up until the next background sweep had
+/// something to fetch.
+#[test]
+fn a_manual_fetch_tells_the_frontend_the_auth_badge_is_gone() {
+    let h = Harness::new("fetch-auth-badge");
+    let origin = TempRepo::new("fetch-auth-badge-origin");
+    origin.write("a.txt", "one\n");
+    origin.commit_all("initial");
+    let git = TempRepo::new("fetch-auth-badge");
+    git.git(&["remote", "add", "origin", &origin.remote_url()]);
+    h.open(vec![repo("r", git.path()), repo("other", &h.dir.join("other"))]);
+    {
+        let state = h.state();
+        let mut current = state.root.lock().unwrap();
+        let root = current.as_mut().unwrap();
+        root.auth_needed.insert("r".to_string());
+        root.auth_needed.insert("other".to_string());
+    }
+    let published = h.record(crate::fetchsweep::FETCH_SWEEP_EVENT);
+
+    tauri::async_runtime::block_on(crate::fetch_repo("r".to_string(), h.handle().clone())).unwrap();
+
+    let published = published.lock().unwrap();
+    assert_eq!(published.len(), 1, "expected exactly one fetch event, got {published:?}");
+    // The other repo's badge stays: nobody fetched it.
+    assert_eq!(published[0]["authNeeded"], serde_json::json!(["other"]));
+    assert!(published[0]["lastFetchAt"]["r"].is_i64(), "the fetch time was not published");
+}
+
 /// Root-swap wiring: `WriteQueues::retain_known` and `RepoWatchers::retain_reads`
 /// are tested in their own files, and this checks `sync_watchers` still calls
 /// both. A root swap that drops a repo must drop its queue and its throttle

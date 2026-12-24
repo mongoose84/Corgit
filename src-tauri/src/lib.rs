@@ -929,9 +929,11 @@ fn persist_root_settings(app: &AppHandle, root_path: &Path, pins: HashSet<String
 /// outcome: the user is sitting right there, and this attempt's own result is
 /// the freshest signal about whether the repo still needs attention.
 #[tauri::command]
-async fn fetch_repo(repo_id: String, app: AppHandle) -> Result<(), String> {
+async fn fetch_repo<R: Runtime>(repo_id: String, app: AppHandle<R>) -> Result<(), String> {
     let result = write_and_refresh(&app, repo_id.clone(), "Fetch", |path| async move { remote::fetch(&path).await }).await;
-    fetchsweep::record_fetch_attempt(&app, &repo_id).await;
+    fetchsweep::record_fetch_attempt(&app, &repo_id);
+    // The row's ⚿ is drawn from this event and nothing else (§13).
+    fetchsweep::publish_state(&app).await;
     result
 }
 

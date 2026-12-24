@@ -216,34 +216,26 @@ async fn fetch_many(write_queues: Arc<WriteQueues>, repos: Vec<Repo>) -> (Vec<St
 }
 
 /// Records this repo's fetch attempt and clears any "auth needed" flag (§8.7,
-/// §13) — shared by the manual `fetch_repo` command. Persists immediately,
-/// mirroring `emit_repo_status`'s per-write cache save: a manual fetch is a
-/// user action, not a batch the fetch sweep already throttles.
-pub(crate) async fn record_fetch_attempt<R: Runtime>(app: &AppHandle<R>, repo_id: &str) {
+/// §13) — shared by the manual `fetch_repo` command and a bulk fetch's
+/// successes. State only: nothing is on screen or on disk until the caller
+/// runs [`publish_state`], once per command rather than once per repo.
+pub(crate) fn record_fetch_attempt<R: Runtime>(app: &AppHandle<R>, repo_id: &str) {
     let state = app.state::<AppState>();
-    let published = {
-        let mut current = state.root.lock().expect("root mutex poisoned");
-        let Some(root) = current.as_mut() else { return };
-        root.last_fetch_at.insert(repo_id.to_string(), now_unix());
-        root.auth_needed.remove(repo_id);
-        (root.path.clone(), root.statuses.clone(), root.last_fetch_at.clone())
-    };
-    let (root_path, statuses, last_fetch_at) = published;
-    persist_cache(app, &root_path, statuses, last_fetch_at).await;
+    let mut current = state.root.lock().expect("root mutex poisoned");
+    let Some(root) = current.as_mut() else { return };
+    root.last_fetch_at.insert(repo_id.to_string(), now_unix());
+    root.auth_needed.remove(repo_id);
 }
 
-
 /// Publishes `last_fetch_at` and `auth_needed` outside a sweep, and saves the
-/// cache once — what a finished bulk fetch (§5.1) owes the rows it moved.
+/// cache once — what a manual fetch and a finished bulk fetch (§5.1) both owe
+/// the rows they moved.
 ///
-///
-/// Lives here rather than in `bulk.rs`, which is its only caller, so that
-/// `FetchSweepEvent` has exactly one place that builds it. Reusing the event
-/// is deliberate: what changed is exactly what it exists to carry, and that
-/// event exists to carry, and a second event shape saying the same thing is
-/// how the row's ⚿ badge ends up with two ways to be set that disagree.
-/// `elapsed_ms` is zero — the run's own timing belongs to the strip, and the
-/// repo list's header readout is the *status* sweep's number (§1).
+/// Reusing the sweep's event is deliberate: what changed is exactly what it
+/// exists to carry, and a second event shape saying the same thing is how the
+/// row's ⚿ badge ends up with two ways to be set that disagree. `elapsed_ms`
+/// is zero — a bulk run's own timing belongs to the strip, and the repo list's
+/// header readout is the *status* sweep's number (§1).
 pub(crate) async fn publish_state<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
     let published = {
@@ -256,6 +248,6 @@ pub(crate) async fn publish_state<R: Runtime>(app: &AppHandle<R>) {
 
     let event = FetchSweepEvent { root: root_path, last_fetch_at, auth_needed, elapsed_ms: 0 };
     if let Err(err) = app.emit(FETCH_SWEEP_EVENT, event) {
-        log::warn!("could not publish bulk fetch results ({err})");
+        log::warn!("could not publish fetch results ({err})");
     }
 }
