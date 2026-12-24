@@ -1640,8 +1640,8 @@ Rules:
 
 ## 10. Platforms
 
-**Windows ships; Linux is in progress.** It builds, passes the same checks and is gated in CI
-(`Backend (Linux)`), but is not released yet.
+**Windows and Fedora ship**, from the same release (§12). Both pass the same checks in CI. Other
+distributions have no package yet and can build from source.
 
 The code stays **portable by construction** — no Win32 APIs, no hardcoded path separators,
 no shelling to `cmd`, all paths via `PathBuf`. The one deliberate divergence is how repos are
