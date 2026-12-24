@@ -79,11 +79,26 @@ The measurements behind that, including the two that rule out the obvious fixes,
 
 ---
 
+## Installing
+
+Installers are on the [releases page](https://github.com/mongoose84/Corgit/releases) once a
+version is published. Corgit uses the `git` already on your machine, 2.37 or newer.
+
+- **Windows** — run `Corgit_<version>_x64-setup.exe`. It is not code-signed, so SmartScreen
+  warns about it: choose *More info*, then *Run anyway*.
+- **Fedora** — `sudo dnf install ./Corgit-<version>-1.x86_64.rpm`.
+
+There is no auto-update yet, so a new version means downloading it again.
+
+---
+
 ## Prerequisites
+
+To build Corgit yourself:
 
 | | Install |
 | --- | --- |
-| Node 22+ | — |
+| Node 26 | — |
 | Git 2.37+ | — |
 | WebView2 runtime | — |
 | Rust (stable, `x86_64-pc-windows-msvc`) | `winget install Rustlang.Rustup` |
@@ -94,10 +109,11 @@ required even though no C++ is written here. Installing the standalone Build Too
 any existing Visual Studio install untouched; adding the **Desktop development with C++**
 workload to Visual Studio instead works equally well.
 
-On Linux, Node, Git and stable Rust plus the GTK and WebKitGTK headers. On Fedora:
+On Linux, Node, Git and stable Rust plus the GTK and WebKitGTK headers. On Fedora, whose plain
+`nodejs` package is an older version (if it is installed, add `--allowerasing` to swap it out):
 
 ```sh
-sudo dnf install webkit2gtk4.1-devel gtk3-devel librsvg2-devel openssl-devel gcc gcc-c++ make nodejs npm rustup
+sudo dnf install webkit2gtk4.1-devel gtk3-devel librsvg2-devel openssl-devel gcc gcc-c++ make nodejs26-bin nodejs26-npm-bin rustup
 rustup-init
 ```
 
@@ -135,6 +151,29 @@ taskbar, not the `npm run dev` browser tab, which has no Rust backend and only s
 welcome screen. Also produces an NSIS installer at
 `src-tauri/target/release/bundle/nsis/Corgit_<version>_x64-setup.exe`, for a proper
 Start Menu install instead of a loose exe.
+
+On Linux the binary is `src-tauri/target/release/corgit`, and the package is
+`src-tauri/target/release/bundle/rpm/Corgit-<version>-1.x86_64.rpm`.
+
+## Releasing
+
+1. Set `version` in `src-tauri/Cargo.toml` — the only place it is written — and run
+   `cargo check` from `src-tauri/` so that `Cargo.lock` follows. Merge that to `main`.
+2. Tag the merged commit and push the tag:
+
+   ```sh
+   git switch main && git pull
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. `.github/workflows/release.yml` tests and builds on Windows and Linux, and puts both
+   packages on a **draft** release. It refuses a tag that does not match the version or is
+   not on `main`.
+4. Install both packages, try them, then press *Publish* on GitHub.
+
+To try a packaging change without a tag, run the *Release* workflow by hand from the Actions
+tab: it builds the packages and creates no release.
 
 ## Checks
 

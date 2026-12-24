@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
 
       # `ci` rather than `install`: fails on a lockfile that disagrees with
@@ -133,8 +133,8 @@ jobs:
   # to make on its own merits, not a side effect of adding CI, so it is left
   # out until someone decides to make it.
   #
-  # `tauri build`: produces an NSIS installer and takes ~10 min. It belongs in
-  # a release workflow (§12, build step 10), not on every pull request.
+  # `tauri build`: produces the installers and takes ~10 min. It belongs in the
+  # release workflow (`release.yml`, §12), not on every pull request.
   #
   # Two plausible speed-ups for the backend job, both measured on a cold tree
   # and both rejected — recorded so they do not get re-proposed:
