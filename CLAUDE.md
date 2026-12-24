@@ -158,3 +158,7 @@ The backend job is dominated by compiling ~506 crates: ~3 min cold, ~25 s warm. 
 `Swatinem/rust-cache` step is the only thing that matters for its runtime, and it can only
 restore from a cache saved on the default branch. `main` must have run the workflow at
 least once or every PR builds cold.
+
+`release.yml` is separate: a `v*` tag builds the NSIS installer and the `.rpm` onto a draft
+release (§12). The app version lives only in `src-tauri/Cargo.toml`, and the Node version for
+both workflows only in `.nvmrc`; do not add either back anywhere else.

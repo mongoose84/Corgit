@@ -1,7 +1,6 @@
 {
   "name": "corgit",
   "private": true,
-  "version": "0.1.0",
   "type": "module",
   "description": "A fast dashboard over many local git repositories",
   "scripts": {
