@@ -2033,7 +2033,9 @@ suppression — the paths git names are the useful part of that message.
 
 **Retry runs in the repo that failed**, with the arguments it failed with, whatever is selected
 when it is pressed. The banner outlives a change of selection, and *Discard* or *Delete* was
-confirmed for one repo only.
+confirmed for one repo only. *Commit + Push* is the exception to "same operation": once its
+commit has landed, Retry only pushes, because committing again would take whatever has been
+staged since.
 
 ### The log, and Recent Problems
 

@@ -297,6 +297,54 @@ describe('Retry on a failed write', () => {
   });
 });
 
+/*
+ * Commit + Push can fail with its commit already made. Committing again would
+ * take whatever has been staged since, under the old message.
+ */
+describe('Retry on a failed Commit + Push', () => {
+  const TIMED_OUT = 'git push timed out after 120 s';
+
+  async function failThenRetry(committed: boolean, upstream: string | null) {
+    const store = new RepoStore();
+    store.applyRoot(rootView({ statuses: { api: status({ upstream }) } }));
+    store.select('api');
+    vi.mocked(invoke).mockRejectedValueOnce({ message: TIMED_OUT, committed });
+    const landed = await store.commitAndPush('fix: it');
+
+    // The banner outlives a change of selection, here as for any other write.
+    store.select('web');
+    vi.mocked(invoke).mockClear();
+    notices.raised?.retry?.();
+    return { landed, calls: vi.mocked(invoke).mock.calls };
+  }
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    notices.dismiss();
+  });
+
+  it('only pushes once the commit has landed', async () => {
+    const { landed, calls } = await failThenRetry(true, 'origin/main');
+
+    expect(calls).toEqual([['push_repo', { repoId: 'api' }]]);
+    // What clears the compose box: the message is already in the history.
+    expect(landed).toBe(true);
+  });
+
+  it('publishes instead when the branch still has no upstream', async () => {
+    const { calls } = await failThenRetry(true, null);
+
+    expect(calls).toEqual([['publish_branch', { repoId: 'api' }]]);
+  });
+
+  it('runs both steps again when the commit itself failed', async () => {
+    const { landed, calls } = await failThenRetry(false, 'origin/main');
+
+    expect(calls).toEqual([['commit_and_push', { repoId: 'api', message: 'fix: it' }]]);
+    expect(landed).toBe(false);
+  });
+});
+
 describe('bulkProgressText', () => {
   // The count is dropped only for the placeholder `runBulk` paints before the
   // backend's first event — never once a real total has arrived, including

@@ -174,6 +174,51 @@ fn a_failed_write_still_ends_its_busy_marker() {
     assert_eq!(ended.lock().unwrap().len(), 1, "a failed write left its row marked busy");
 }
 
+/// Runs Commit + Push in a repo whose push can only fail — there is no
+/// `origin` — and returns what the frontend would be told.
+fn failed_commit_and_push(h: &Harness, message: &str) -> crate::CommitPushError {
+    tauri::async_runtime::block_on(async {
+        // Commit + Push reads the branch from the known status, so there has to
+        // be one. Any write publishes it.
+        crate::write_and_refresh(h.handle(), "r".to_string(), "Stage", |_| async { Ok(()) }).await.unwrap();
+        crate::commit_then_push(h.handle(), "r".to_string(), message.to_string()).await.unwrap_err()
+    })
+}
+
+/// §13's *Retry* after a push that failed: the frontend only pushes again if it
+/// is told that the commit is already there. Told otherwise it commits twice,
+/// taking whatever has been staged since along with it.
+#[test]
+fn a_failed_push_reports_that_the_commit_landed() {
+    let h = Harness::new("commit-push-landed");
+    let git = TempRepo::new("commit-push-landed");
+    git.write("a.txt", "one\n");
+    git.commit_all("initial");
+    git.write("a.txt", "two\n");
+    git.git(&["add", "a.txt"]);
+    h.open(vec![repo("r", git.path())]);
+
+    let err = failed_commit_and_push(&h, "second");
+
+    assert!(err.committed, "the commit landed but was reported as missing: {}", err.message);
+    assert_eq!(git.git_stdout(&["log", "-1", "--format=%s"]), "second");
+}
+
+/// The other half: nothing was committed, so *Retry* has to run both steps.
+#[test]
+fn a_failed_commit_reports_that_nothing_landed() {
+    let h = Harness::new("commit-push-refused");
+    let git = TempRepo::new("commit-push-refused");
+    git.write("a.txt", "one\n");
+    git.commit_all("initial");
+    h.open(vec![repo("r", git.path())]);
+
+    let err = failed_commit_and_push(&h, "second");
+
+    assert!(!err.committed, "a refused commit was reported as landed");
+    assert_eq!(git.git_stdout(&["log", "-1", "--format=%s"]), "initial");
+}
+
 /// Root-swap wiring: `WriteQueues::retain_known` and `RepoWatchers::retain_reads`
 /// are tested in their own files, and this checks `sync_watchers` still calls
 /// both. A root swap that drops a repo must drop its queue and its throttle

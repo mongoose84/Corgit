@@ -1048,6 +1048,19 @@ async fn publish_branch(repo_id: String, app: AppHandle) -> Result<(), String> {
     write_and_refresh(&app, repo_id, "Publish branch", |path| async move { remote::publish(&path).await }).await
 }
 
+/// What `commit_and_push` reports when it fails, instead of the bare message
+/// every other write returns. It is the one command made of two operations, so
+/// "it failed" leaves open whether the commit exists — and *Retry* must not
+/// make it a second time (§13): by then the index may hold other work, which
+/// would be committed under the old message.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommitPushError {
+    message: String,
+    /// The commit landed and only the push is left to do.
+    committed: bool,
+}
+
 /// Commit, then push in one step. Whether that push needs `-u origin` is
 /// decided up front from the known status, before the commit runs, since a
 /// fresh commit does not change what the branch tracks.
@@ -1065,19 +1078,36 @@ async fn publish_branch(repo_id: String, app: AppHandle) -> Result<(), String> {
 /// it at the branch's own name. Neither can push a branch other than the one
 /// just committed to, because both refspecs resolve `HEAD` when git runs.
 #[tauri::command]
-async fn commit_and_push(repo_id: String, message: String, app: AppHandle) -> Result<(), String> {
+async fn commit_and_push(repo_id: String, message: String, app: AppHandle) -> Result<(), CommitPushError> {
+    commit_then_push(&app, repo_id, message).await
+}
+
+/// `commit_and_push` for any runtime, so that `mockapp.rs` can run it.
+async fn commit_then_push<R: Runtime>(
+    app: &AppHandle<R>,
+    repo_id: String,
+    message: String,
+) -> Result<(), CommitPushError> {
     // Detached HEAD fails here rather than after `commit::commit` has already
     // written a commit that the push would then not carry. It is its own check
     // rather than a consequence of `needs_publish`, which reports `false` for
     // a detached HEAD (there is no branch to publish) and would otherwise send
     // it down the plain-push path to fail in git's words instead of ours.
-    let needs_publish = publish_needed(&app, &repo_id)?;
+    let needs_publish =
+        publish_needed(app, &repo_id).map_err(|message| CommitPushError { message, committed: false })?;
 
-    write_and_refresh(&app, repo_id, "Commit + Push", |path| async move {
+    // Set from inside the operation rather than returned by it, so that
+    // `write_and_refresh` keeps the one error type every other write has.
+    let committed = AtomicBool::new(false);
+    let landed = &committed;
+    let result = write_and_refresh(app, repo_id, "Commit + Push", |path| async move {
         commit::commit(&path, &message).await?;
+        landed.store(true, Ordering::Relaxed);
         if needs_publish { remote::publish(&path).await } else { remote::push(&path).await }
     })
-    .await
+    .await;
+
+    result.map_err(|message| CommitPushError { message, committed: committed.load(Ordering::Relaxed) })
 }
 
 /// Read from the currently known status rather than querying git fresh — this
@@ -1102,7 +1132,7 @@ fn current_branch(app: &AppHandle, repo_id: &str) -> Result<String, String> {
 /// error — `push` on a branch that turns out to need publishing stops with
 /// git's own message, and `publish` on one that did not re-points an upstream
 /// at the branch it was already tracking.
-fn publish_needed(app: &AppHandle, repo_id: &str) -> Result<bool, String> {
+fn publish_needed<R: Runtime>(app: &AppHandle<R>, repo_id: &str) -> Result<bool, String> {
     let state = app.state::<AppState>();
     let current = state.root.lock().expect("root mutex poisoned");
     let root = current.as_ref().ok_or_else(|| "No folder is open".to_string())?;

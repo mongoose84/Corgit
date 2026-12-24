@@ -110,7 +110,10 @@ pub async fn unstage_all(repo: &Path) -> Result<(), String> {
 pub async fn commit(repo: &Path, message: &str) -> Result<(), String> {
     let output = git::write_stdin(repo, &["commit", "-F", "-"], message).await?;
     if !output.ok {
-        return Err(full_message(&output.stderr));
+        // Both streams, like `branch::merge_message`: a refused commit explains
+        // itself on stdout ("nothing to commit, working tree clean") with an
+        // empty stderr, which on its own reads as a bare "git failed".
+        return Err(full_message(&format!("{}\n{}", output.stdout.trim(), output.stderr.trim())));
     }
     Ok(())
 }
@@ -227,6 +230,19 @@ mod tests {
     // them, both of which fail silently and destroy work when they are wrong.
 
     use crate::testrepo::TempRepo;
+
+    /// Git puts this on stdout and leaves stderr empty, so reading stderr alone
+    /// told the user nothing but "git failed".
+    #[tokio::test]
+    async fn a_commit_with_nothing_staged_says_so() {
+        let repo = TempRepo::new("commit-nothing");
+        repo.write("a.txt", "one\n");
+        repo.commit_all("initial");
+
+        let err = commit(repo.path(), "again").await.unwrap_err();
+
+        assert!(err.contains("nothing to commit"), "git's own explanation was lost: {err}");
+    }
 
     /// `DISCARD_FLAGS`' actual promise, as opposed to its value — which the
     /// test above already pins and which says nothing about this.

@@ -64,6 +64,14 @@ export interface FileChanges {
   conflicted: FileEntry[];
 }
 
+/** What `commit_and_push` rejects with — the one write whose error is not a
+ *  plain string, because it is the one that can half succeed. */
+interface CommitPushError {
+  message: string;
+  /** The commit landed and only the push is left to do. */
+  committed: boolean;
+}
+
 interface RootView {
   path: string;
   repos: Repo[];
@@ -820,8 +828,44 @@ export class RepoStore {
     return this.write('merge_abort', {}, 'Abort merge');
   }
 
-  async commitAndPush(message: string): Promise<boolean> {
-    return this.write('commit_and_push', { message }, 'Commit + Push');
+  /** Two operations behind one button, so not a plain `write()`: when it
+   *  fails, *Retry* has to know which half is left. Once the commit exists,
+   *  committing again would take whatever has been staged since and put it
+   *  under this message — so from there on Retry only pushes (§13).
+   *
+   *  Returns whether the **commit** landed, not whether everything did: that is
+   *  what the compose box clears on, and a message already in the history is
+   *  one the box must not offer again.
+   *
+   *  `id` is a parameter only for *Retry*, as in `write()`. */
+  async commitAndPush(message: string, id: string | undefined = this.selectedId): Promise<boolean> {
+    if (!id) return false;
+
+    this.#lastWriteError = null;
+    try {
+      await invoke('commit_and_push', { repoId: id, message });
+      return true;
+    } catch (err) {
+      const failure = err as CommitPushError;
+      this.#lastWriteError = failure.message;
+      notices.raise(id, 'Commit + Push', failure.message, () => {
+        if (failure.committed) void this.pushOrPublish(id);
+        else void this.commitAndPush(message, id);
+      });
+      return failure.committed;
+    }
+  }
+
+  /** The push half of a *Commit + Push*, run on its own. Which of the two is
+   *  read from the status when *Retry* is pressed, not when the push failed: a
+   *  publish that timed out may still have set the upstream. */
+  private async pushOrPublish(id: string): Promise<void> {
+    const status = this.statuses[id];
+    if (status !== undefined && needsPublish(status)) {
+      await this.write('publish_branch', {}, 'Publish branch', id);
+    } else {
+      await this.write('push_repo', {}, 'Push', id);
+    }
   }
 
   /** Branch switching from the graph (§8.3, §8.4) — `kind` mirrors the ref
