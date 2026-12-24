@@ -1622,7 +1622,8 @@ Rules:
 3. `cache.json` is a **cache, never truth**. On any parse failure: delete, rebuild silently,
    never show the user an error.
 4. **Debounced writes** — every 30 s and on quit, not on every status change.
-5. Deleting the cache must never lose pins. Hence two files.
+5. Deleting the cache must never lose pins. Hence two files. Nor may an older save: changes to
+   `roots/<hash>.json` are written in the order they were made.
 6. **`cache/` is bounded by the recent-roots list; `roots/` is not.** Each time a root is
    opened, cache files for roots no longer on the list are deleted — reopening one through
    *Open Folder…* costs a single cold sweep. Pins are never pruned: a folder off the recent

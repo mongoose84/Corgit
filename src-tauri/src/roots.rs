@@ -125,8 +125,9 @@ pub fn load(config_dir: &Path, root: &Path) -> RootSettings {
     }
 }
 
-/// Atomic write (§9.5 rule 1) — see [`atomicfile`]. Pins can be toggled faster
-/// than a save completes, so two of these overlapping is ordinary.
+/// Atomic write (§9.5 rule 1) — see [`atomicfile`]. Atomic is not ordered: pins
+/// can be toggled faster than a save completes, and it is the caller,
+/// `update_root_settings`, that keeps an older snapshot from landing last.
 ///
 /// Stamps `root` from the argument rather than trusting the caller's field:
 /// the recorded path is only worth having if it is the one the file name was
