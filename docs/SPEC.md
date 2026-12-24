@@ -1661,8 +1661,10 @@ Still to do before a Linux release:
 
 - **Verifying the UI in WebKitGTK**, which is not Chromium: large-DOM performance, CSS, and
   the custom title bar (§4.1) under Wayland.
-- **Packaging** — `.rpm` first, then `.deb`. AppImage last: it sets library paths that every
-  child process inherits, and here those children are the user's own git and its hooks.
+
+**Packaging** is an `.rpm` (§12), which depends on `git` because Corgit is nothing without it.
+`.deb` is next. AppImage last: it sets library paths that every child process inherits, and
+here those children are the user's own git and its hooks.
 
 Practical implication: keep graph row counts capped aggressively (§5.3) — WebKitGTK
 is slower than Chromium at large DOM.
@@ -1799,6 +1801,18 @@ wanted, with no second rule and no second colour.
 ---
 
 ## 12. Distribution & updates
+
+### Releases
+
+Pushing a `v*` tag runs `release.yml`, which builds the NSIS installer and the `.rpm` and puts
+both on one **draft** GitHub release. A person installs them and publishes: CI never opens a
+window, so it cannot say that the app works.
+
+The version is written once, in `src-tauri/Cargo.toml`. `tauri.conf.json` and `package.json`
+leave it out rather than repeat it, and a tag that disagrees with it, or that is not on
+`main`, fails before anything is built.
+
+### Signing
 
 Two **separate** signing systems, easy to confuse:
 
