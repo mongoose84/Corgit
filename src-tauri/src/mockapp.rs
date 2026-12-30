@@ -174,6 +174,120 @@ fn a_failed_write_still_ends_its_busy_marker() {
     assert_eq!(ended.lock().unwrap().len(), 1, "a failed write left its row marked busy");
 }
 
+/// Runs Commit + Push in a repo whose push can only fail — there is no
+/// `origin` — and returns what the frontend would be told.
+fn failed_commit_and_push(h: &Harness, message: &str) -> crate::CommitPushError {
+    tauri::async_runtime::block_on(async {
+        // Commit + Push reads the branch from the known status, so there has to
+        // be one. Any write publishes it.
+        crate::write_and_refresh(h.handle(), "r".to_string(), "Stage", |_| async { Ok(()) }).await.unwrap();
+        crate::commit_then_push(h.handle(), "r".to_string(), message.to_string()).await.unwrap_err()
+    })
+}
+
+/// §13's *Retry* after a push that failed: the frontend only pushes again if it
+/// is told that the commit is already there. Told otherwise it commits twice,
+/// taking whatever has been staged since along with it.
+#[test]
+fn a_failed_push_reports_that_the_commit_landed() {
+    let h = Harness::new("commit-push-landed");
+    let git = TempRepo::new("commit-push-landed");
+    git.write("a.txt", "one\n");
+    git.commit_all("initial");
+    git.write("a.txt", "two\n");
+    git.git(&["add", "a.txt"]);
+    h.open(vec![repo("r", git.path())]);
+
+    let err = failed_commit_and_push(&h, "second");
+
+    assert!(err.committed, "the commit landed but was reported as missing: {}", err.message);
+    assert_eq!(git.git_stdout(&["log", "-1", "--format=%s"]), "second");
+}
+
+/// The other half: nothing was committed, so *Retry* has to run both steps.
+#[test]
+fn a_failed_commit_reports_that_nothing_landed() {
+    let h = Harness::new("commit-push-refused");
+    let git = TempRepo::new("commit-push-refused");
+    git.write("a.txt", "one\n");
+    git.commit_all("initial");
+    h.open(vec![repo("r", git.path())]);
+
+    let err = failed_commit_and_push(&h, "second");
+
+    assert!(!err.committed, "a refused commit was reported as landed");
+    assert_eq!(git.git_stdout(&["log", "-1", "--format=%s"]), "initial");
+}
+
+/// §13's ⚿ badge: a manual fetch is the only thing that clears it, and the
+/// frontend redraws it from `fetch:sweep` alone. Clearing the flag in Rust
+/// without saying so left the badge up until the next background sweep had
+/// something to fetch.
+#[test]
+fn a_manual_fetch_tells_the_frontend_the_auth_badge_is_gone() {
+    let h = Harness::new("fetch-auth-badge");
+    let origin = TempRepo::new("fetch-auth-badge-origin");
+    origin.write("a.txt", "one\n");
+    origin.commit_all("initial");
+    let git = TempRepo::new("fetch-auth-badge");
+    git.git(&["remote", "add", "origin", &origin.remote_url()]);
+    h.open(vec![repo("r", git.path()), repo("other", &h.dir.join("other"))]);
+    {
+        let state = h.state();
+        let mut current = state.root.lock().unwrap();
+        let root = current.as_mut().unwrap();
+        root.auth_needed.insert("r".to_string());
+        root.auth_needed.insert("other".to_string());
+    }
+    let published = h.record(crate::fetchsweep::FETCH_SWEEP_EVENT);
+
+    tauri::async_runtime::block_on(crate::fetch_repo("r".to_string(), h.handle().clone())).unwrap();
+
+    let published = published.lock().unwrap();
+    assert_eq!(published.len(), 1, "expected exactly one fetch event, got {published:?}");
+    // The other repo's badge stays: nobody fetched it.
+    assert_eq!(published[0]["authNeeded"], serde_json::json!(["other"]));
+    assert!(published[0]["lastFetchAt"]["r"].is_i64(), "the fetch time was not published");
+}
+
+/// Pins have no copy but `roots/<hash>.json` (§9.5 rule 5), and every change
+/// writes the whole file from a thread of its own. Saved out of order, an older
+/// snapshot lands last and a pin the user can see is missing at next launch.
+///
+/// Pins and selection together because that is the ordinary case: pin a repo,
+/// then click another. Many rounds because the wrong order is a matter of luck
+/// — without the ordering, six runs out of six failed before round 25.
+#[test]
+fn overlapping_pin_and_selection_changes_leave_the_newest_on_disk() {
+    let h = Harness::new("pin-order");
+    let ids: Vec<String> = (0..6).map(|n| format!("repo-{n}")).collect();
+    h.open(ids.iter().map(|id| repo(id, &h.dir.join(id))).collect());
+
+    for round in 0..40 {
+        let start = std::sync::Barrier::new(ids.len() * 2);
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let (start, app) = (&start, h.handle());
+                scope.spawn(move || {
+                    start.wait();
+                    crate::toggle_pin(id.clone(), app.clone()).unwrap();
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    crate::set_selected_repo(Some(id.clone()), app.clone()).unwrap();
+                });
+            }
+        });
+
+        let state = h.state();
+        let current = state.root.lock().unwrap();
+        let root = current.as_ref().unwrap();
+        let saved = crate::roots::load(&state.config_dir, &root.path);
+        assert_eq!(saved.pins, root.pins, "round {round}: the pins on disk are not the pins on screen");
+        assert_eq!(saved.last_selected, root.selected, "round {round}: an older selection was saved last");
+    }
+}
+
 /// Root-swap wiring: `WriteQueues::retain_known` and `RepoWatchers::retain_reads`
 /// are tested in their own files, and this checks `sync_watchers` still calls
 /// both. A root swap that drops a repo must drop its queue and its throttle
@@ -219,6 +333,87 @@ fn closing_the_root_prunes_every_queue_and_throttle() {
 
     assert_eq!(state.write_queues.len(), 0, "a closed root's write queue survived");
     assert!(!state.watchers.throttles("r"), "a closed root's throttle entry survived");
+}
+
+/// A rescan of a slow drive must not hold the root while it waits: every row,
+/// every git operation and the window's own focus handling need that lock. The
+/// scan here stands in for the slow one and looks at the lock from inside it.
+#[test]
+fn a_rescan_leaves_the_root_unlocked_while_it_reads_the_disk() {
+    let h = Harness::new("rescan-unlocked");
+    h.open(vec![repo("old", &h.dir.join("old"))]);
+
+    let (_, view) = crate::rescan(h.handle(), |_| {
+        assert!(h.state().root.try_lock().is_ok(), "the root was locked during the scan");
+        vec![repo("new", &h.dir.join("new"))]
+    })
+    .unwrap();
+
+    assert_eq!(view.repos.iter().map(|repo| repo.id.as_str()).collect::<Vec<_>>(), ["new"]);
+}
+
+/// What unlocking it costs: another folder can be opened during the scan, and
+/// its repo list must not be replaced by the old folder's.
+#[test]
+fn a_rescan_overtaken_by_another_root_is_dropped() {
+    let h = Harness::new("rescan-overtaken");
+    h.open(vec![repo("old", &h.dir.join("old"))]);
+
+    let (generation, view) = crate::rescan(h.handle(), |_| {
+        h.open(vec![repo("other", &h.dir.join("other"))]);
+        h.state().root.lock().unwrap().as_mut().unwrap().generation = 2;
+        vec![repo("old", &h.dir.join("old"))]
+    })
+    .unwrap();
+
+    assert_eq!(generation, 2);
+    assert_eq!(view.repos[0].id, "other", "a scan of the previous folder replaced the open one");
+}
+
+/// The same rule at startup, where a remembered folder on a disconnected drive
+/// is a wait for a timeout.
+#[test]
+fn looking_for_the_last_root_leaves_the_settings_unlocked() {
+    let h = Harness::new("initial-unlocked");
+    let (gone, there) = (h.dir.join("gone"), h.dir.join("there"));
+    h.state().settings.lock().unwrap().recent_roots = vec![gone, there.clone()];
+
+    let found = crate::first_available_root(h.handle(), |root| {
+        assert!(h.state().settings.try_lock().is_ok(), "the settings were locked during the look");
+        root == there
+    });
+
+    assert_eq!(found, Some(there));
+}
+
+/// `set_focused` is called on the thread that paints, so it may wait for
+/// nothing. The root is held here the way a busy app would hold it, and on this
+/// same thread — a version that waited would hang rather than fail.
+///
+/// The blur is the other half: it comes while the focus is still waiting, and
+/// must win, or an unfocused window keeps its tickers (§6).
+#[test]
+fn a_focus_change_never_waits_and_the_latest_one_wins() {
+    let h = Harness::new("focus-order");
+    h.open(vec![]);
+
+    let state = h.state();
+    let busy = state.root.lock().unwrap();
+    let focus = crate::set_focused(h.handle(), true);
+    let blur = crate::set_focused(h.handle(), false);
+    drop(busy);
+    tauri::async_runtime::block_on(async {
+        focus.await.unwrap();
+        blur.await.unwrap();
+    });
+    assert!(state.ticker.lock().unwrap().is_none(), "the sweep ticker outlived the blur");
+    assert!(state.fetch_ticker.lock().unwrap().is_none(), "the fetch ticker outlived the blur");
+
+    // And a focus on its own does start them, or the above proves nothing.
+    tauri::async_runtime::block_on(crate::set_focused(h.handle(), true)).unwrap();
+    assert!(state.ticker.lock().unwrap().is_some());
+    assert!(state.fetch_ticker.lock().unwrap().is_some());
+    tauri::async_runtime::block_on(crate::set_focused(h.handle(), false)).unwrap();
 }
 
 /// Cache-prune wiring: `cache::prune` is tested in `cache.rs`, and this checks

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { notices } from './notices.svelte';
 import { RepoStore, bulkProgressText, type RepoStatus } from './repos.svelte';
 
 /*
@@ -15,6 +17,8 @@ import { RepoStore, bulkProgressText, type RepoStatus } from './repos.svelte';
  * repo both broken and fine at once. None of the three throws, and none is
  * visible in a screenshot of the good case.
  */
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 function status(overrides: Partial<RepoStatus> = {}): RepoStatus {
   return {
@@ -241,6 +245,103 @@ describe('applyRepoStatus', () => {
     });
 
     expect(store.files?.staged[0].path).toBe('a.txt');
+  });
+});
+
+/*
+ * The one place here that mocks IPC. Which repo a command is sent to is the
+ * whole assertion, and getting it wrong is silent: a *Retry* that follows the
+ * selection succeeds, in a repo the user never confirmed anything for — and
+ * for Discard and Delete there is no undoing that.
+ */
+describe('Retry on a failed write', () => {
+  const LOCKED = "fatal: Unable to create 'C:/dev/code/api/.git/index.lock': File exists.";
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    notices.dismiss();
+  });
+
+  it('goes to the repo that failed, not the one selected since', async () => {
+    const store = new RepoStore();
+    store.applyRoot(rootView());
+    store.select('api');
+    vi.mocked(invoke).mockRejectedValue(LOCKED);
+    await store.discardPaths(['a.txt']);
+    const retry = notices.raised?.retry;
+
+    store.select('web');
+    vi.mocked(invoke).mockClear();
+    retry?.();
+
+    expect(vi.mocked(invoke).mock.calls).toEqual([['discard_paths', { repoId: 'api', paths: ['a.txt'] }]]);
+  });
+
+  // A retry that fails raises a banner of its own, and its Retry is a new one.
+  it('still goes there when the retry itself has to be retried', async () => {
+    const store = new RepoStore();
+    store.applyRoot(rootView());
+    store.select('api');
+    vi.mocked(invoke).mockRejectedValue(LOCKED);
+    await store.discardPaths(['a.txt']);
+
+    store.select('web');
+    const first = notices.raised;
+    first?.retry?.();
+    await vi.waitFor(() => expect(notices.raised).not.toBe(first));
+    vi.mocked(invoke).mockClear();
+    notices.raised?.retry?.();
+
+    expect(notices.raised?.repoId).toBe('api');
+    expect(vi.mocked(invoke).mock.calls).toEqual([['discard_paths', { repoId: 'api', paths: ['a.txt'] }]]);
+  });
+});
+
+/*
+ * Commit + Push can fail with its commit already made. Committing again would
+ * take whatever has been staged since, under the old message.
+ */
+describe('Retry on a failed Commit + Push', () => {
+  const TIMED_OUT = 'git push timed out after 120 s';
+
+  async function failThenRetry(committed: boolean, upstream: string | null) {
+    const store = new RepoStore();
+    store.applyRoot(rootView({ statuses: { api: status({ upstream }) } }));
+    store.select('api');
+    vi.mocked(invoke).mockRejectedValueOnce({ message: TIMED_OUT, committed });
+    const landed = await store.commitAndPush('fix: it');
+
+    // The banner outlives a change of selection, here as for any other write.
+    store.select('web');
+    vi.mocked(invoke).mockClear();
+    notices.raised?.retry?.();
+    return { landed, calls: vi.mocked(invoke).mock.calls };
+  }
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    notices.dismiss();
+  });
+
+  it('only pushes once the commit has landed', async () => {
+    const { landed, calls } = await failThenRetry(true, 'origin/main');
+
+    expect(calls).toEqual([['push_repo', { repoId: 'api' }]]);
+    // What clears the compose box: the message is already in the history.
+    expect(landed).toBe(true);
+  });
+
+  it('publishes instead when the branch still has no upstream', async () => {
+    const { calls } = await failThenRetry(true, null);
+
+    expect(calls).toEqual([['publish_branch', { repoId: 'api' }]]);
+  });
+
+  it('runs both steps again when the commit itself failed', async () => {
+    const { landed, calls } = await failThenRetry(false, 'origin/main');
+
+    expect(calls).toEqual([['commit_and_push', { repoId: 'api', message: 'fix: it' }]]);
+    expect(landed).toBe(false);
   });
 });
 

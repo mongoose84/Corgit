@@ -1173,6 +1173,11 @@ than the one above, and the one above is worth keeping. Re-establishing all of t
 rows from the sweep itself, the selected repo's files and open diff from the republish
 above.
 
+**None of it runs on the main thread.** 17 ms is a local disk; on a slow or disconnected drive
+each watch is a wait, and on the thread that paints that is a frozen window. Focus and blur are
+handed to a background thread and acted on in order, the latest winning. For the same reason no
+lock the window needs is held while the disk is read.
+
 Fetch additionally: skips repos with no remote, skips repos fetched within the last
 interval, and records `last_fetch_at` per repo.
 
@@ -1622,7 +1627,8 @@ Rules:
 3. `cache.json` is a **cache, never truth**. On any parse failure: delete, rebuild silently,
    never show the user an error.
 4. **Debounced writes** — every 30 s and on quit, not on every status change.
-5. Deleting the cache must never lose pins. Hence two files.
+5. Deleting the cache must never lose pins. Hence two files. Nor may an older save: changes to
+   `roots/<hash>.json` are written in the order they were made.
 6. **`cache/` is bounded by the recent-roots list; `roots/` is not.** Each time a root is
    opened, cache files for roots no longer on the list are deleted — reopening one through
    *Open Folder…* costs a single cold sweep. Pins are never pruned: a folder off the recent
@@ -1634,8 +1640,8 @@ Rules:
 
 ## 10. Platforms
 
-**Windows ships; Linux is in progress.** It builds, passes the same checks and is gated in CI
-(`Backend (Linux)`), but is not released yet.
+**Windows and Fedora ship**, from the same release (§12). Both pass the same checks in CI. Other
+distributions have no package yet and can build from source.
 
 The code stays **portable by construction** — no Win32 APIs, no hardcoded path separators,
 no shelling to `cmd`, all paths via `PathBuf`. The one deliberate divergence is how repos are
@@ -2030,6 +2036,12 @@ collapsible "Details":
 
 Checkout-blocked keeps git's own stderr rather than a translation, and so has no id and no
 suppression — the paths git names are the useful part of that message.
+
+**Retry runs in the repo that failed**, with the arguments it failed with, whatever is selected
+when it is pressed. The banner outlives a change of selection, and *Discard* or *Delete* was
+confirmed for one repo only. *Commit + Push* is the exception to "same operation": once its
+commit has landed, Retry only pushes, because committing again would take whatever has been
+staged since.
 
 ### The log, and Recent Problems
 
