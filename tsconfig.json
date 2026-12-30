@@ -13,5 +13,9 @@
     "noEmit": true,
     "types": ["node", "svelte", "vite/client"]
   },
+  // TypeScript 7 no longer lets svelte-check feed it `.svelte` files; it only
+  // reads them through a mapper named here. Without this entry the typecheck
+  // fails outright, because no component is part of the program.
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
   "include": ["src/**/*.ts", "src/**/*.svelte", "vite.config.ts"]
 }
